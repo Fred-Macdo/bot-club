@@ -9,19 +9,16 @@ from decimal import Decimal
 from enum import Enum
 from pydantic import BaseModel, Field, field_validator, ConfigDict, model_validator
 import uuid
-from bson import ObjectId
 
 
-class PyObjectId(ObjectId):
+class PyObjectId(str):
     @classmethod
     def __get_validators__(cls):
         yield cls.validate
 
     @classmethod
-    def validate(cls, v):
-        if not ObjectId.is_valid(v):
-            raise ValueError("Invalid ObjectId")
-        return ObjectId(v)
+    def validate(cls, v, info=None):
+        return str(v)
 
     @classmethod
     def __get_pydantic_json_schema__(cls, field_schema):
@@ -379,9 +376,9 @@ class PortfolioSnapshot(BaseModel):
     @field_validator("strategy_id", "user_id", mode="before")
     @classmethod
     def coerce_objectid_to_str(cls, v):
-        if isinstance(v, ObjectId):
+        if isinstance(v, uuid.UUID):
             return str(v)
-        return v
+        return str(v) if v is not None else v
 
     @field_validator(
         "total_value",
@@ -469,7 +466,7 @@ class StrategyPortfolio(BaseModel):
     """
 
     model_config = ConfigDict(
-        json_encoders={Decimal: str, datetime: lambda v: v.isoformat(), ObjectId: str},
+        json_encoders={Decimal: str, datetime: lambda v: v.isoformat(), uuid.UUID: str},
         arbitrary_types_allowed=True,
     )
 
@@ -486,10 +483,10 @@ class StrategyPortfolio(BaseModel):
     @field_validator("strategy_id", "user_id", mode="before")
     @classmethod
     def _coerce_to_str(cls, v):
-        """Accept both ObjectId and str, always store as str."""
-        if isinstance(v, ObjectId):
+        """Accept UUID or str, always store as str."""
+        if isinstance(v, uuid.UUID):
             return str(v)
-        return v
+        return str(v) if v is not None else v
 
     # Capital
     initial_capital: Decimal = Field(..., description="Initial capital")
@@ -739,7 +736,7 @@ class StrategyPortfolio(BaseModel):
         self.performance.avg_holding_period_days = avg_holding_period
         self.performance.calculated_at = datetime.now(tz=timezone.utc)
 
-    def update_equity_curve(self, current_prices: Dict[str, Decimal]):
+    def update_equity_curve(self, current_prices: Dict[str, Decimal], bar_time: Optional[datetime] = None):
         """
         Record a snapshot of the current portfolio state
         """
@@ -763,6 +760,7 @@ class StrategyPortfolio(BaseModel):
         lot_count = sum(len(lots) for lots in self.lots.values())
 
         snapshot = PortfolioSnapshot(
+            timestamp=bar_time or datetime.now(tz=timezone.utc),
             total_value=total_value,
             cash=self.current_cash,
             positions_value=positions_value,
@@ -804,7 +802,7 @@ class StrategyPortfolioDocument(BaseModel):
 
     model_config = ConfigDict(
         arbitrary_types_allowed=True,
-        json_encoders={ObjectId: str, Decimal: str, datetime: lambda v: v.isoformat()},
+        json_encoders={uuid.UUID: str, Decimal: str, datetime: lambda v: v.isoformat()},
     )
 
     id: PyObjectId = Field(default_factory=PyObjectId, alias="_id")

@@ -1,315 +1,193 @@
 from datetime import datetime, timezone
 from typing import List, Optional, Union
-from motor.motor_asyncio import AsyncIOMotorDatabase
+import uuid
 
-from ..models.strategy import Strategy, UserStrategy
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..database.orm_models import BacktestORM, DefaultStrategyORM, StrategyORM
 from ..models.backtest import Backtest
-from ..utils.mongo_helpers import PyObjectId
-from ..utils.redis_client import redis_client
-from ..utils.db_executor import run_db_operation
-import json
-
-# Strategy Collection Name
-STRATEGY_COLLECTION = "strategy"
-BACKTEST_COLLECTION = "backtest_result"
-DEFAULT_STRATEGIES_COLLECTION = "default_strategies"
+from ..models.strategy import Strategy, UserStrategy
 
 
-def execute_find(collection, query, sort=None):
-    """Helper to execute find synchronously in thread"""
-    cursor = collection.find(query)
-    if sort:
-        cursor = cursor.sort(sort)
-    return list(cursor)
+def _orm_to_strategy(obj: StrategyORM) -> Strategy:
+    return Strategy(
+        _id=str(obj.id),
+        user_id=str(obj.user_id),
+        name=obj.name,
+        description=obj.description or "",
+        config=obj.config,
+        is_active=obj.is_active,
+        is_paper=obj.is_paper,
+        created_at=obj.created_at,
+        updated_at=obj.updated_at,
+    )
 
 
-# backend/app/crud/strategy.py
 async def get_strategies_by_user_id(
-    db: AsyncIOMotorDatabase, user_id: Union[str, PyObjectId]
+    db: AsyncSession, user_id: Union[str, uuid.UUID]
 ) -> List[Strategy]:
-    """Get all strategies for a specific user (match both ObjectId and str user_id fields)"""
-    strategies_collection = db.strategy
-    # Match both ObjectId and string user_id
-    user_id_str = str(user_id)
-    query = {"$or": [{"user_id": user_id}, {"user_id": user_id_str}]}
-
-    # Count total documents
-    total_count = await run_db_operation(strategies_collection.count_documents, query)
-    print(f"DEBUG CRUD: Found {total_count} strategies for user_id: {user_id}")
-    strategies = []
-    # Execute find and list conversion in thread to avoid threading issues with Cursor
-    raw_strategies = await run_db_operation(execute_find, strategies_collection, query)
-
-    for strategy_doc in raw_strategies:
-        try:
-            # Try to create Strategy object
-            strategy = Strategy(**strategy_doc)
-            strategies.append(strategy)
-        except Exception as e:
-            print(f"DEBUG CRUD: Error parsing strategy: {str(e)}")
-
-            # Try to fix common issues
-            fixed_doc = fix_strategy_document(strategy_doc)
-            if fixed_doc:
-                try:
-                    strategy = Strategy(**fixed_doc)
-                    strategies.append(strategy)
-                except Exception as e2:
-                    print(f"DEBUG CRUD: Even fixed strategy failed: {str(e2)}")
-
-    return strategies
-
-
-def fix_strategy_document(doc: dict) -> dict:
-    """Try to fix common issues with strategy documents"""
+    """Get all strategies for a specific user."""
     try:
-        fixed_doc = doc.copy()
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
+        return []
 
-        # Ensure required fields exist
-        if "config" not in fixed_doc or not fixed_doc["config"]:
-            fixed_doc["config"] = {
-                "symbols": ["AAPL"],
-                "timeframe": "1d",
-                "start_date": "2024-01-01",
-                "end_date": "2024-12-31",
-                "entry_conditions": [],
-                "exit_conditions": [],
-                "risk_management": {
-                    "position_sizing_method": "risk_based",
-                    "risk_per_trade": 0.02,
-                    "stop_loss": 0.05,
-                    "take_profit": 0.10,
-                    "max_position_size": 10000.0,
-                    "atr_multiplier": 2.0,
-                },
-                "indicators": [],
-            }
-
-        # Ensure config has required subfields
-        config = fixed_doc["config"]
-        if "symbols" not in config:
-            config["symbols"] = ["AAPL"]
-        if "timeframe" not in config:
-            config["timeframe"] = "1d"
-        if "start_date" not in config:
-            config["start_date"] = "2024-01-01"
-        if "end_date" not in config:
-            config["end_date"] = "2024-12-31"
-        if "entry_conditions" not in config:
-            config["entry_conditions"] = []
-        if "exit_conditions" not in config:
-            config["exit_conditions"] = []
-        if "indicators" not in config:
-            config["indicators"] = []
-        if "risk_management" not in config:
-            config["risk_management"] = {
-                "position_sizing_method": "risk_based",
-                "risk_per_trade": 0.02,
-                "stop_loss": 0.05,
-                "take_profit": 0.10,
-                "max_position_size": 10000.0,
-                "atr_multiplier": 2.0,
-            }
-
-        # Ensure basic fields exist
-        if "name" not in fixed_doc:
-            fixed_doc["name"] = "Unnamed Strategy"
-        if "description" not in fixed_doc:
-            fixed_doc["description"] = "No description provided"
-        if "is_active" not in fixed_doc:
-            fixed_doc["is_active"] = False
-        if "is_paper" not in fixed_doc:
-            fixed_doc["is_paper"] = True
-        if "created_at" not in fixed_doc:
-            fixed_doc["created_at"] = datetime.now(tz=timezone.utc)
-        if "updated_at" not in fixed_doc:
-            fixed_doc["updated_at"] = datetime.now(tz=timezone.utc)
-
-        return fixed_doc
-
-    except Exception as e:
-        print(f"DEBUG CRUD: Error fixing document: {str(e)}")
-        return None
+    result = await db.execute(
+        select(StrategyORM)
+        .where(StrategyORM.user_id == uid)
+        .order_by(StrategyORM.created_at.desc())
+    )
+    rows = result.scalars().all()
+    return [_orm_to_strategy(row) for row in rows]
 
 
 async def get_strategy_by_id(
-    db: AsyncIOMotorDatabase, strategy_id: PyObjectId, user_id: PyObjectId
+    db: AsyncSession, strategy_id: Union[str, uuid.UUID], user_id: Union[str, uuid.UUID]
 ) -> Optional[Strategy]:
-    """Get a strategy by ID (ensuring it belongs to the user)"""
-    strategy_data = await run_db_operation(
-        db[STRATEGY_COLLECTION].find_one, {"_id": strategy_id, "user_id": user_id}
+    """Get a strategy by ID (ensuring it belongs to the user)."""
+    try:
+        sid = uuid.UUID(str(strategy_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
+        return None
+
+    result = await db.execute(
+        select(StrategyORM).where(StrategyORM.id == sid, StrategyORM.user_id == uid)
     )
-    if strategy_data:
-        return Strategy(**strategy_data)
-    return None
+    row = result.scalar_one_or_none()
+    return _orm_to_strategy(row) if row else None
 
 
 async def create_strategy(
-    db: AsyncIOMotorDatabase, strategy_data: UserStrategy, user_id: PyObjectId
+    db: AsyncSession, strategy_data: UserStrategy, user_id: Union[str, uuid.UUID]
 ) -> Strategy:
-    """Create a new strategy"""
-    strategy = Strategy(
-        user_id=user_id,
+    """Create a new strategy."""
+    uid = uuid.UUID(str(user_id))
+    orm_obj = StrategyORM(
+        user_id=uid,
         name=strategy_data.name,
         description=strategy_data.description,
-        config=strategy_data.config.model_dump(),  # Convert config model to dict
-        created_at=datetime.now(tz=timezone.utc),
-        updated_at=datetime.now(tz=timezone.utc),
+        config=strategy_data.config.model_dump(),
+        is_active=True,
+        is_paper=True,
     )
-
-    strategy_dict = strategy.model_dump(by_alias=True)
-    result = await run_db_operation(db[STRATEGY_COLLECTION].insert_one, strategy_dict)
-
-    # Fetch the created strategy with the new ID
-    created_strategy = await get_strategy_by_id(db, result.inserted_id, user_id)
-    return created_strategy
+    db.add(orm_obj)
+    await db.commit()
+    await db.refresh(orm_obj)
+    return _orm_to_strategy(orm_obj)
 
 
 async def update_strategy(
-    db: AsyncIOMotorDatabase,
-    strategy_id: PyObjectId,
+    db: AsyncSession,
+    strategy_id: Union[str, uuid.UUID],
     update_data: UserStrategy,
-    user_id: PyObjectId,
+    user_id: Union[str, uuid.UUID],
 ) -> Optional[Strategy]:
-    """Update an existing strategy"""
-    # Create update dictionary
+    """Update an existing strategy."""
+    try:
+        sid = uuid.UUID(str(strategy_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
+        return None
+
+    result = await db.execute(
+        select(StrategyORM).where(StrategyORM.id == sid, StrategyORM.user_id == uid)
+    )
+    orm_obj = result.scalar_one_or_none()
+    if not orm_obj:
+        return None
+
     update_dict = update_data.model_dump(
         exclude_unset=True, exclude={"id", "user_id", "created_at", "updated_at"}
     )
+    for k, v in update_dict.items():
+        if hasattr(orm_obj, k):
+            setattr(orm_obj, k, v)
+    orm_obj.updated_at = datetime.now(tz=timezone.utc)
 
-    if not update_dict:
-        return await get_strategy_by_id(db, strategy_id, user_id)
-
-    # Handle config conversion to dict if present
-    if "config" in update_dict and update_dict["config"]:
-        # If it's a model, dump it. If it's already a dict, leave it.
-        pass
-
-    update_dict["updated_at"] = datetime.now(tz=timezone.utc)
-
-    result = await run_db_operation(
-        db[STRATEGY_COLLECTION].update_one,
-        {"_id": strategy_id, "user_id": user_id},
-        {"$set": update_dict},
-    )
-
-    if result.matched_count:
-        return await get_strategy_by_id(db, strategy_id, user_id)
-
-    return None
+    await db.commit()
+    await db.refresh(orm_obj)
+    return _orm_to_strategy(orm_obj)
 
 
 async def delete_strategy(
-    db: AsyncIOMotorDatabase, strategy_id: PyObjectId, user_id: PyObjectId
+    db: AsyncSession, strategy_id: Union[str, uuid.UUID], user_id: Union[str, uuid.UUID]
 ) -> bool:
-    """Delete a strategy"""
-    result = await run_db_operation(
-        db[STRATEGY_COLLECTION].delete_one, {"_id": strategy_id, "user_id": user_id}
+    """Delete a strategy."""
+    try:
+        sid = uuid.UUID(str(strategy_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
+        return False
+
+    result = await db.execute(
+        delete(StrategyORM).where(StrategyORM.id == sid, StrategyORM.user_id == uid)
     )
-    return result.deleted_count > 0
+    await db.commit()
+    return (result.rowcount or 0) > 0
 
 
 async def toggle_strategy_status(
-    db: AsyncIOMotorDatabase,
-    strategy_id: PyObjectId,
-    user_id: PyObjectId,
+    db: AsyncSession,
+    strategy_id: Union[str, uuid.UUID],
+    user_id: Union[str, uuid.UUID],
     is_active: bool,
 ) -> Optional[Strategy]:
-    """Toggle strategy active status"""
-    result = await run_db_operation(
-        db[STRATEGY_COLLECTION].update_one,
-        {"_id": strategy_id, "user_id": user_id},
-        {"$set": {"is_active": is_active, "updated_at": datetime.now(tz=timezone.utc)}},
+    """Toggle strategy active status."""
+    try:
+        sid = uuid.UUID(str(strategy_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
+        return None
+
+    result = await db.execute(
+        select(StrategyORM).where(StrategyORM.id == sid, StrategyORM.user_id == uid)
     )
+    orm_obj = result.scalar_one_or_none()
+    if not orm_obj:
+        return None
 
-    if result.modified_count:
-        return await get_strategy_by_id(db, strategy_id, user_id)
-    return None
-
-
-# Backtest CRUD operations
-async def save_backtest_result(
-    db: AsyncIOMotorDatabase, strategy_id: PyObjectId, backtest_result: Backtest
-) -> Backtest:
-    """Save backtest results"""
-    backtest_result.strategy_id = strategy_id
-    backtest_result.created_at = datetime.now(tz=timezone.utc)
-
-    result_dict = backtest_result.dict(by_alias=True)
-    result = await run_db_operation(db[BACKTEST_COLLECTION].insert_one, result_dict)
-
-    backtest_result.id = result.inserted_id
-    return backtest_result
-
-
-async def get_backtest_results_by_strategy(
-    db: AsyncIOMotorDatabase, strategy_id: PyObjectId
-) -> List[Backtest]:
-    """Get all backtest results for a strategy"""
-    results = []
-    # Use execute_find helper with sort
-    raw_results = await run_db_operation(
-        execute_find,
-        db[BACKTEST_COLLECTION],
-        {"strategy_id": strategy_id},
-        sort=[("created_at", -1)],
-    )
-
-    for result_data in raw_results:
-        results.append(Backtest(**result_data))
-    return results
-
-
-async def get_backtest_result_by_id(
-    db: AsyncIOMotorDatabase, backtest_id: PyObjectId
-) -> Optional[Backtest]:
-    """Get a specific backtest result by ID"""
-    result_data = await run_db_operation(
-        db[BACKTEST_COLLECTION].find_one, {"_id": backtest_id}
-    )
-    if result_data:
-        return Backtest(**result_data)
-    return None
+    orm_obj.is_active = is_active
+    orm_obj.updated_at = datetime.now(tz=timezone.utc)
+    await db.commit()
+    await db.refresh(orm_obj)
+    return _orm_to_strategy(orm_obj)
 
 
 async def delete_backtest_results_by_strategy(
-    db: AsyncIOMotorDatabase, strategy_id: PyObjectId
+    db: AsyncSession, strategy_id: Union[str, uuid.UUID]
 ) -> bool:
-    """Delete all backtest results for a strategy (when strategy is deleted)"""
-    result = await run_db_operation(
-        db[BACKTEST_COLLECTION].delete_many, {"strategy_id": strategy_id}
-    )
-    return result.deleted_count > 0
+    """Delete all backtest results for a strategy."""
+    try:
+        sid = uuid.UUID(str(strategy_id))
+    except ValueError:
+        return False
+
+    result = await db.execute(delete(BacktestORM).where(BacktestORM.strategy_id == sid))
+    await db.commit()
+    return (result.rowcount or 0) > 0
 
 
-async def get_default_strategies_from_db(db: AsyncIOMotorDatabase) -> List[dict]:
-    """Get all default strategies from the default_strategies collection"""
-    strategies = []
-    # Use execute_find helper
-    raw_strategies = await run_db_operation(execute_find, db.default_strategies, {})
-
-    for doc in raw_strategies:
-        # Return raw documents for the API to convert to StrategyCreate
-        strategies.append(doc)
-
-    return strategies
+async def get_default_strategies_from_db(db: AsyncSession) -> List[dict]:
+    """Get all default strategies from PostgreSQL."""
+    result = await db.execute(select(DefaultStrategyORM))
+    rows = result.scalars().all()
+    return [
+        {
+            "_id": str(r.id),
+            "id": str(r.id),
+            "name": r.template_name,
+            "description": r.template_description or "",
+            "config": r.yaml_config,
+            "created_at": r.created_at,
+        }
+        for r in rows
+    ]
 
 
 async def get_strategy_by_id_cached(
-    db: AsyncIOMotorDatabase, strategy_id: str, user_id: str
+    db: AsyncSession, strategy_id: str, user_id: str
 ) -> Optional[Strategy]:
-    """Get strategy with Redis caching"""
-    cache_key = f"strategy:{strategy_id}:{user_id}"
-
-    # Try cache first
-    cached_strategy = await redis_client.get(cache_key)
-    if cached_strategy:
-        return Strategy(**json.loads(cached_strategy))
-
-    # Fallback to database
-    strategy = await get_strategy_by_id(db, strategy_id, user_id)
-    if strategy:
-        # Cache for 5 minutes
-        await redis_client.set_with_ttl(cache_key, strategy.model_dump(), 300)
-
-    return strategy
+    """Fetch strategy directly from indexed PostgreSQL."""
+    return await get_strategy_by_id(db, strategy_id, user_id)

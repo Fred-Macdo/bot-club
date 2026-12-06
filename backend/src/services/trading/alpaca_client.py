@@ -11,14 +11,16 @@ import logging
 import time
 from typing import Dict, Any, Optional, List, Literal
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 logger = logging.getLogger(__name__)
 
 
 class AlpacaTradingClient:
     """
-    Synchronous Alpaca REST client for use inside Celery tasks.
-    Uses requests library for blocking HTTP calls.
+    Synchronous Alpaca REST client for use inside background workers.
+    Uses a requests.Session with automatic retries on transient connection errors.
     """
 
     PAPER_BASE_URL = "https://paper-api.alpaca.markets"
@@ -34,12 +36,27 @@ class AlpacaTradingClient:
             "APCA-API-SECRET-KEY": secret_key,
             "Content-Type": "application/json",
         }
+        self._session = requests.Session()
+        retry = Retry(
+            total=3,
+            connect=3,
+            read=2,
+            backoff_factor=0.5,
+            status_forcelist=[502, 503, 504],
+            allowed_methods=["GET", "POST", "DELETE"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
 
     # ==================== ACCOUNT ====================
 
     def get_account(self) -> Dict[str, Any]:
         """Get account information"""
-        resp = requests.get(f"{self.base_url}/v2/account", headers=self.headers)
+        resp = self._session.get(
+            f"{self.base_url}/v2/account", headers=self.headers, timeout=15
+        )
         resp.raise_for_status()
         return resp.json()
 

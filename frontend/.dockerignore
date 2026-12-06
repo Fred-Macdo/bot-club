@@ -1,0 +1,33 @@
+# Dependencies — never include, always install fresh in image
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Build output — rebuilt inside the image
+build/
+
+# Secrets and environment files — never bake into images
+.env
+.env.*
+!.env.example
+
+# Test artifacts
+coverage/
+.nyc_output/
+
+# Editor / OS artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Git
+.git/
+.github/
+.gitignore
+
+# Documentation
+README.md
+*.md

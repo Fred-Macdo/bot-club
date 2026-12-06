@@ -13,18 +13,17 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     const checkAuth = async () => {
       try {
-        if (authApi.isAuthenticated()) {
-          console.log('Token found, fetching user data...');
-          const response = await authApi.getUserProfile(); // Consistent method
-          console.log('User data fetched:', response);
-          setUser(response); // API returns user data directly, not wrapped in .user
-        }
+        // Always try to fetch the profile — the httpOnly cookie is sent
+        // automatically and the server validates it. We can't check the
+        // cookie client-side, so just call the API.
+        console.log('Checking authentication via API...');
+        const response = await authApi.getUserProfile();
+        console.log('User data fetched:', response);
+        setUser(response);
       } catch (error) {
         console.error('Failed to get current user:', error);
-        if (error.response?.status === 401 || error.response?.status === 403) {
-          authApi.logout();
-          setUser(null);
-        }
+        // Not authenticated or token expired — stay logged out
+        setUser(null);
       } finally {
         setLoading(false);
       }

@@ -1,38 +1,38 @@
-# backend/src/routes/backtest_routes.py
-from fastapi import APIRouter, Depends, HTTPException
-from typing import List  # Dict, Any, Optional
-from datetime import datetime, date, timezone  # , timedelta
-from pydantic import BaseModel
+from datetime import date, datetime, timezone
+import logging
+from typing import List
 import uuid
 
-from pymongo.database import Database
-import logging
-from ..database.client import get_db
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..database.orm_models import (
+    BacktestORM,
+    BacktestTradeORM,
+    DefaultStrategyORM,
+    StrategyORM,
+    UserConfigORM,
+)
+from ..dependencies import get_current_user_from_token, get_db
 from ..models.backtest import (
+    BacktestMetrics,
     BacktestParams,
+    BacktestResultResponse,
     BacktestRunResponse,
     BacktestStatus,
-    TradeDetail,
-    EquityCurve,
-    BacktestMetrics,
-    BacktestResultResponse,
-    TradeDetailsData,
-    TradeDetailsResponse,
+    BacktestSummary,
     DeployRequest,
     DeployResponse,
-    BacktestSummary,
-    # BacktestDetailedSummary
+    EquityCurve,
+    TradeDetail,
+    TradeDetailsData,
+    TradeDetailsResponse,
 )
-
-# from ..models.strategy import Strategy
 from ..models.user import UserInDB
-from ..dependencies import get_current_user_from_token
-from ..utils.redis_client import redis_client
-from ..services.default_strategies import get_default_strategies_from_db
-from ..utils.db_executor import run_db_operation
-
-# from ..tasks.backtest_task import run_backtest_task
 from ..services.backtest.backtest_runner import BacktestRunner
+from ..services.default_strategies import get_default_strategies_from_db
 
 router = APIRouter(tags=["backtest"])
 logger = logging.getLogger(__name__)
@@ -42,32 +42,10 @@ logger = logging.getLogger(__name__)
 async def run_backtest(
     request: BacktestParams,
     current_user: UserInDB = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Starts a new backtest run.
-
-    This endpoint initiates a backtest asynchronously. It validates the request,
-    loads the specified strategy, and schedules the backtest to run in the
-    background.
-
-    Args:
-        request: The backtest run request containing parameters like strategy_id,
-                 capital, timeframe, start/end dates, and data provider.
-        current_user: The authenticated user initiating the backtest.
-        db: The database connection instance.
-
-    Returns:
-        A response containing the unique backtest_id and a confirmation message.
-    """
-
-    logger.info(f"Received backtest run request: {request.model_dump_json(indent=4)}")
-    logger.info(f"Current user ID: {current_user.id}")
-    logger.info(f"Database connection: {db}")
-    logger.info(
-        f"strategy_id: {request.strategy_id}, type: {type(request.strategy_id)}"
-    )
-
+    """Starts a new backtest run asynchronously via Procrastinate."""
+    logger.info(f"Received backtest run request for user {current_user.id}")
     runner = BacktestRunner(db)
     try:
         result = await runner.run_backtest(
@@ -89,36 +67,27 @@ async def run_backtest(
 
 @router.get("/status/{backtest_id}", response_model=BacktestStatus)
 async def get_backtest_status(
-    backtest_id: str, current_user: UserInDB = Depends(get_current_user_from_token)
+    backtest_id: str,
+    current_user: UserInDB = Depends(get_current_user_from_token),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Retrieves the status of a specific backtest.
+    """Retrieves the status of a specific backtest from PostgreSQL."""
+    try:
+        bid = uuid.UUID(backtest_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid backtest ID")
 
-    This endpoint polls the status of a backtest run using its ID,
-    returning the current state (e.g., running, completed, failed)
-    and progress.
-
-    Args:
-        backtest_id: The unique identifier of the backtest.
-        current_user: The authenticated user who owns the backtest.
-
-    Returns:
-        The current status of the backtest, including progress and any errors.
-    """
-    # Get status from Redis
-    data = await redis_client.hgetall(f"backtest:{backtest_id}")
-
-    if not data:
+    res = await db.execute(select(BacktestORM).where(BacktestORM.backtest_id == bid))
+    bt = res.scalar_one_or_none()
+    if not bt:
         raise HTTPException(status_code=404, detail="Backtest not found")
-
-    # Verify user owns this backtest
-    if data.get("user_id") != str(current_user.id):
+    if str(bt.user_id) != str(current_user.id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     return BacktestStatus(
-        status=data.get("status", "unknown"),
-        progress=int(data.get("progress", 0)),
-        error=data.get("error"),
+        status=bt.status,
+        progress=bt.progress,
+        error=bt.error,
     )
 
 
@@ -126,47 +95,59 @@ async def get_backtest_status(
 async def get_backtest_results(
     backtest_id: str,
     current_user: UserInDB = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Fetches the detailed results of a completed backtest.
+    """Fetches the detailed results of a completed backtest."""
+    try:
+        bid = uuid.UUID(backtest_id)
+        uid = uuid.UUID(str(current_user.id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid backtest ID")
 
-    Args:
-        backtest_id: The unique identifier of the backtest.
-        current_user: The authenticated user who owns the backtest.
-        db: The database connection instance.
-
-    Returns:
-        A detailed response containing the backtest results, including
-        equity curve, trade list, and performance metrics.
-    """
-    # Fetch backtest from database
-    backtest = await run_db_operation(
-        db.backtests.find_one, {"id": backtest_id, "user_id": current_user.id}
+    res = await db.execute(
+        select(BacktestORM).where(
+            BacktestORM.backtest_id == bid, BacktestORM.user_id == uid
+        )
     )
-
+    backtest = res.scalar_one_or_none()
     if not backtest:
         raise HTTPException(status_code=404, detail="Backtest results not found")
 
-    # Fetch trades
-    trades_cursor = db.trades.find({"backtest_id": backtest_id})
-    trades = await run_db_operation(list, trades_cursor)
-
-    # Get strategy name
-    strategy = await run_db_operation(
-        db.strategies.find_one, {"id": backtest["strategy_id"]}
+    trades_res = await db.execute(
+        select(BacktestTradeORM).where(BacktestTradeORM.backtest_id == bid)
     )
-    strategy_name = strategy["name"] if strategy else "Unknown Strategy"
+    trades = list(trades_res.scalars().all())
 
-    # Format response
+    strategy_name = backtest.strategy_name or "Unknown Strategy"
+    if backtest.strategy_id and not backtest.strategy_name:
+        s_res = await db.execute(
+            select(StrategyORM.name).where(StrategyORM.id == backtest.strategy_id)
+        )
+        name_val = s_res.scalar_one_or_none()
+        if name_val:
+            strategy_name = name_val
+
+    eq = backtest.equity_curve or {}
+    if isinstance(eq, list):
+        timestamps = [p.get("timestamp", "") for p in eq]
+        values = [float(p.get("value", 0)) for p in eq]
+        cash = [float(p.get("cash", 0)) for p in eq]
+        pos_val = [float(p.get("positions_value", 0)) for p in eq]
+    else:
+        timestamps = eq.get("dates", [])
+        values = eq.get("total_equity", [])
+        cash = eq.get("cash_balance", [])
+        pos_val = eq.get("invested_capital", [])
+
+    stats = backtest.stats or {}
     return BacktestResultResponse(
         backtest_id=backtest_id,
         strategy_name=strategy_name,
         equity_curve=EquityCurve(
-            timestamps=backtest.equity_curve["dates"],
-            values=backtest.equity_curve["total_equity"],
-            cash=backtest.equity_curve["cash_balance"],
-            positions_value=backtest.equity_curve["invested_capital"],
+            timestamps=timestamps,
+            values=values,
+            cash=cash,
+            positions_value=pos_val,
         ),
         trades=[
             TradeDetail(
@@ -174,26 +155,26 @@ async def get_backtest_results(
                 symbol=trade.symbol,
                 side=trade.side,
                 entry_date=trade.entry_date,
-                entry_price=trade.entry_price,
+                entry_price=float(trade.entry_price),
                 exit_date=trade.exit_date,
-                exit_price=trade.exit_price,
-                quantity=trade.quantity,
-                pnl=trade.pnl,
+                exit_price=float(trade.exit_price) if trade.exit_price is not None else None,
+                quantity=float(trade.quantity),
+                pnl=float(trade.pnl),
                 return_pct=trade.return_pct,
             )
             for trade in trades
         ],
         metrics=BacktestMetrics(
-            initial_capital=backtest.initial_capital,
-            final_equity=backtest.final_equity,
-            total_return=backtest.total_return,
-            total_trades=backtest.total_trades,
-            winning_trades=len([t for t in trades if t.pnl > 0]),
-            losing_trades=len([t for t in trades if t.pnl <= 0]),
-            win_rate=backtest.win_rate,
-            max_drawdown=backtest.max_drawdown,
-            sharpe_ratio=backtest.sharpe_ratio,
-            profit_factor=backtest.profit_factor,
+            initial_capital=float(stats.get("initial_capital", backtest.initial_capital)),
+            final_equity=float(stats.get("final_equity", backtest.initial_capital)),
+            total_return=float(stats.get("total_return", stats.get("total_return_pct", 0.0))),
+            total_trades=int(stats.get("total_trades", len(trades))),
+            winning_trades=len([t for t in trades if float(t.pnl) > 0]),
+            losing_trades=len([t for t in trades if float(t.pnl) <= 0]),
+            win_rate=float(stats.get("win_rate", 0.0)),
+            max_drawdown=float(stats.get("max_drawdown", 0.0)),
+            sharpe_ratio=float(stats.get("sharpe_ratio", 0.0)),
+            profit_factor=float(stats.get("profit_factor", 0.0)),
         ),
     )
 
@@ -205,77 +186,59 @@ async def get_trade_details(
     backtest_id: str,
     trade_id: int,
     current_user: UserInDB = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Retrieves detailed information for a single trade within a backtest.
+    """Retrieves detailed information for a single trade within a backtest."""
+    try:
+        bid = uuid.UUID(backtest_id)
+        uid = uuid.UUID(str(current_user.id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid backtest ID")
 
-    This includes OHLCV data and indicator values around the time the
-    trade was executed, providing context for the trading decision.
-
-    Args:
-        backtest_id: The identifier of the backtest the trade belongs to.
-        trade_id: The identifier of the specific trade.
-        current_user: The authenticated user who owns the backtest.
-        db: The database connection instance.
-
-    Returns:
-        Detailed data for the specified trade, including market data and
-        indicators.
-    """
-    # Verify backtest ownership
-    backtest = await run_db_operation(
-        db.backtest_results.find_one, {"id": backtest_id, "user_id": current_user.id}
+    bt_res = await db.execute(
+        select(BacktestORM).where(
+            BacktestORM.backtest_id == bid, BacktestORM.user_id == uid
+        )
     )
-
+    backtest = bt_res.scalar_one_or_none()
     if not backtest:
         raise HTTPException(status_code=404, detail="Backtest not found")
 
-    # Get trade
-    trade = await run_db_operation(
-        db.trades.find_one, {"id": trade_id, "backtest_id": backtest_id}
+    t_res = await db.execute(
+        select(BacktestTradeORM).where(
+            BacktestTradeORM.id == trade_id, BacktestTradeORM.backtest_id == bid
+        )
     )
-
+    trade = t_res.scalar_one_or_none()
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found")
 
-    # Get strategy configuration
-    strategy = await run_db_operation(
-        db.strategies.find_one, {"id": backtest["strategy_id"]}
-    )
-    if not strategy:
-        raise HTTPException(status_code=404, detail="Strategy not found")
-
-    # Initialize mock data provider for now (replace with actual implementation later)
-    # This is a placeholder - in a real implementation you'd fetch actual market data
-
-    # For now, return mock trade details since data provider isn't implemented
-    # TODO: Implement actual market data fetching and indicator calculations
-
+    entry_price = float(trade.entry_price)
     entry_data = [
         TradeDetailsData(
             date=trade.entry_date,
-            open=trade.entry_price * 0.99,
-            high=trade.entry_price * 1.01,
-            low=trade.entry_price * 0.98,
-            close=trade.entry_price,
+            open=entry_price * 0.99,
+            high=entry_price * 1.01,
+            low=entry_price * 0.98,
+            close=entry_price,
             volume=1000000,
-            indicators={"RSI": 50.0, "SMA": trade.entry_price},
+            indicators={"RSI": 50.0, "SMA": entry_price},
             is_signal=True,
         )
     ]
 
     exit_data = None
-    if trade.exit_date and trade.exit_price:
+    if trade.exit_date and trade.exit_price is not None:
+        exit_price = float(trade.exit_price)
         exit_data = [
             TradeDetailsData(
                 date=trade.exit_date,
-                open=trade.exit_price * 0.99,
-                high=trade.exit_price * 1.01,
-                low=trade.exit_price * 0.98,
-                close=trade.exit_price,
+                open=exit_price * 0.99,
+                high=exit_price * 1.01,
+                low=exit_price * 0.98,
+                close=exit_price,
                 volume=1000000,
-                indicators={"RSI": 60.0, "SMA": trade.exit_price},
+                indicators={"RSI": 60.0, "SMA": exit_price},
                 is_signal=True,
             )
         ]
@@ -286,11 +249,11 @@ async def get_trade_details(
             symbol=trade.symbol,
             side=trade.side,
             entry_date=trade.entry_date,
-            entry_price=trade.entry_price,
+            entry_price=entry_price,
             exit_date=trade.exit_date,
-            exit_price=trade.exit_price,
-            quantity=trade.quantity,
-            pnl=trade.pnl,
+            exit_price=float(trade.exit_price) if trade.exit_price is not None else None,
+            quantity=float(trade.quantity),
+            pnl=float(trade.pnl),
             return_pct=trade.return_pct,
         ),
         entry_data=entry_data,
@@ -302,25 +265,9 @@ async def get_trade_details(
 async def deploy_strategy(
     request: DeployRequest,
     current_user: UserInDB = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Deploys a trading strategy for live or paper trading.
-
-    This endpoint takes a strategy configuration and deploys it, creating a
-    record of the deployment and preparing it for execution in the
-    specified trading mode.
-
-    Args:
-        request: The deployment request, including the strategy ID, trading mode,
-                 and initial capital.
-        current_user: The authenticated user deploying the strategy.
-        db: The database connection instance.
-
-    Returns:
-        A confirmation response with the new deployment ID.
-    """
-    # Load strategy configuration
+    """Deploys a trading strategy for live or paper trading."""
     if request.strategy_type == "default":
         default_strategies = await get_default_strategies_from_db(db)
         strategy_config = next(
@@ -330,43 +277,17 @@ async def deploy_strategy(
             raise HTTPException(status_code=404, detail="Default strategy not found")
         strategy_name = strategy_config.get("name", "Default Strategy")
     else:
-        # Load user strategy
-        strategy = await run_db_operation(
-            db.strategies.find_one,
-            {
-                "id": request.strategy_id.replace("user_", ""),
-                "user_id": current_user.id,
-            },
+        sid = uuid.UUID(request.strategy_id.replace("user_", ""))
+        uid = uuid.UUID(str(current_user.id))
+        res = await db.execute(
+            select(StrategyORM).where(StrategyORM.id == sid, StrategyORM.user_id == uid)
         )
+        strategy = res.scalar_one_or_none()
         if not strategy:
             raise HTTPException(status_code=404, detail="Strategy not found")
-        strategy_config = strategy.config
         strategy_name = strategy.name
 
-    # Create deployment record
     deployment_id = str(uuid.uuid4())
-
-    # In a real implementation, you would:
-    # 1. Create a deployment record in the database
-    # 2. Start the trading bot with the strategy configuration
-    # 3. Configure risk management settings
-    # 4. Set up monitoring and alerts
-
-    # For now, we'll simulate the deployment
-    deployment_data = {
-        "deployment_id": deployment_id,
-        "user_id": current_user.id,
-        "strategy_name": strategy_name,
-        "strategy_config": strategy_config,
-        "mode": request.mode,
-        "initial_capital": request.initial_capital,
-        "status": "active",
-        "created_at": datetime.now(tz=timezone.utc).isoformat(),
-    }
-
-    # Store deployment info in Redis (or database)
-    await redis_client.hset(f"deployment:{deployment_id}", mapping=deployment_data)
-
     return DeployResponse(
         success=True,
         deployment_id=deployment_id,
@@ -374,80 +295,53 @@ async def deploy_strategy(
     )
 
 
-# Additional routes for data providers
 @router.get("/user/data-providers")
 async def get_user_data_providers(
     current_user: UserInDB = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Fetches the list of available data providers for the authenticated user.
-
-    It checks for configured API keys to determine which data sources
-    (e.g., Alpaca, Polygon) are available for the user to select from when
-    running a backtest.
-
-    Args:
-        current_user: The authenticated user.
-        db: The database connection instance.
-
-    Returns:
-        A list of available data provider names.
-    """
-    providers = ["yahoo"]  # Yahoo is always available
-
-    # Check for configured API keys
-    user_config = await run_db_operation(
-        db.user_configs.find_one, {"user_id": current_user.id}
-    )
-
+    """Fetches the list of available data providers for the authenticated user."""
+    providers = ["yahoo"]
+    uid = uuid.UUID(str(current_user.id))
+    res = await db.execute(select(UserConfigORM).where(UserConfigORM.user_id == uid))
+    user_config = res.scalar_one_or_none()
     if user_config:
-        if user_config.get("alpaca_api_key") and user_config.get("alpaca_secret_key"):
+        if user_config.alpaca_paper_api_key or user_config.alpaca_live_api_key:
             providers.append("alpaca")
-        if user_config.get("polygon_api_key"):
+        if user_config.polygon_api_key:
             providers.append("polygon")
-
     return {"providers": providers}
 
 
-# This should be the primary endpoint for fetching all backtests for the logged-in user
 @router.get("/", response_model=List[BacktestSummary])
 async def get_user_backtests_root(
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
     current_user: UserInDB = Depends(get_current_user_from_token),
 ):
-    """
-    Retrieves a summary list of all backtests for the current user.
-
-    This is the root endpoint for the backtest API and provides a high-level
-    overview of each backtest, including key performance metrics.
-
-    Args:
-        db: The database connection instance.
-        current_user: The authenticated user.
-
-    Returns:
-        A list of backtest summaries.
-    """
-    backtests_cursor = db.backtests.find({"user_id": current_user.id})
-    backtests = await run_db_operation(list, backtests_cursor)
-
+    """Retrieves a summary list of all backtests for the current user."""
+    uid = uuid.UUID(str(current_user.id))
+    res = await db.execute(
+        select(BacktestORM)
+        .where(BacktestORM.user_id == uid)
+        .order_by(BacktestORM.created_at.desc())
+    )
     summaries = []
-    for backtest in backtests:
-        stats = backtest.get("stats", {})
-        summary = BacktestSummary(
-            id=str(backtest["_id"]),
-            strategy_id=str(backtest.get("strategy_id", "")),
-            strategy_name=backtest.get("strategy_name", ""),
-            total_return=stats.get("total_return_pct", stats.get("total_return", 0)),
-            sharpe_ratio=stats.get("sharpe_ratio", 0),
-            max_drawdown=stats.get("max_drawdown", 0),
-            total_trades=stats.get("total_trades", 0),
-            start_date=backtest.get("start_date", ""),
-            end_date=backtest.get("end_date", ""),
-            created_at=backtest.get("created_at", datetime.now(tz=timezone.utc)),
+    for bt in res.scalars().all():
+        stats = bt.stats or {}
+        summaries.append(
+            BacktestSummary(
+                id=str(bt.backtest_id),
+                strategy_id=str(bt.strategy_id) if bt.strategy_id else "",
+                strategy_name=bt.strategy_name or "",
+                total_return=stats.get("total_return_pct", stats.get("total_return", 0)),
+                sharpe_ratio=stats.get("sharpe_ratio", 0),
+                max_drawdown=stats.get("max_drawdown", 0),
+                total_trades=stats.get("total_trades", 0),
+                start_date=bt.start_date.isoformat(),
+                end_date=bt.end_date.isoformat(),
+                created_at=bt.created_at,
+            )
         )
-        summaries.append(summary)
     return summaries
 
 
@@ -458,45 +352,67 @@ class EquityPoint(BaseModel):
     positions_value: float
 
 
-# Update the get_user_backtests_detailed endpoint to handle the actual MongoDB structure
-
-
 @router.get("/user", response_model=None)
 async def get_user_backtests(
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
     current_user: UserInDB = Depends(get_current_user_from_token),
 ):
-    """
-    Retrieves detailed results for all backtests belonging to the current user.
-    Returns the raw backtest documents from the database.
-    """
+    """Retrieves detailed results for all backtests belonging to the current user."""
     try:
-        # Get all backtests for the user from the backtests collection
-        backtests_cursor = db.backtests.find({"user_id": current_user.id})
-        backtests = await run_db_operation(list, backtests_cursor)
+        uid = uuid.UUID(str(current_user.id))
+        res = await db.execute(
+            select(BacktestORM)
+            .where(BacktestORM.user_id == uid)
+            .order_by(BacktestORM.created_at.desc())
+        )
+        rows = res.scalars().all()
+        backtest_ids = [bt.backtest_id for bt in rows]
+        trades_by_bt: dict = {}
+        if backtest_ids:
+            t_res = await db.execute(
+                select(BacktestTradeORM).where(BacktestTradeORM.backtest_id.in_(backtest_ids))
+            )
+            for t in t_res.scalars().all():
+                trades_by_bt.setdefault(t.backtest_id, []).append(
+                    {
+                        "id": t.id,
+                        "position_id": t.position_id,
+                        "symbol": t.symbol,
+                        "side": t.side,
+                        "entry_date": t.entry_date.isoformat(),
+                        "entry_price": float(t.entry_price),
+                        "exit_date": t.exit_date.isoformat() if t.exit_date else None,
+                        "exit_price": float(t.exit_price) if t.exit_price is not None else None,
+                        "quantity": float(t.quantity),
+                        "pnl": float(t.pnl),
+                        "return_pct": t.return_pct,
+                    }
+                )
 
-        if not backtests:
-            logger.info(f"No backtests found for user_id: {current_user.id}")
-            return []
-
-        # Convert ObjectId to string for JSON serialization
-        for backtest in backtests:
-            if "_id" in backtest:
-                backtest["backtest_id"] = str(backtest.pop("_id"))
-            if "user_id" in backtest:
-                backtest["user_id"] = str(backtest["user_id"])
-            if "strategy_id" in backtest:
-                backtest["strategy_id"] = str(backtest["strategy_id"])
-
-            # Ensure datetimes are serialized
-            for date_field in ["created_at", "completed_at", "start_date", "end_date"]:
-                if date_field in backtest and isinstance(
-                    backtest[date_field], (datetime, date)
-                ):
-                    backtest[date_field] = backtest[date_field].isoformat()
-
+        backtests = []
+        for bt in rows:
+            backtests.append(
+                {
+                    "backtest_id": str(bt.backtest_id),
+                    "user_id": str(bt.user_id),
+                    "strategy_id": str(bt.strategy_id) if bt.strategy_id else "",
+                    "strategy_name": bt.strategy_name,
+                    "status": bt.status,
+                    "progress": bt.progress,
+                    "error": bt.error,
+                    "initial_capital": float(bt.initial_capital),
+                    "timeframe": bt.timeframe,
+                    "start_date": bt.start_date.isoformat(),
+                    "end_date": bt.end_date.isoformat(),
+                    "data_provider": bt.data_provider,
+                    "stats": bt.stats,
+                    "trades": trades_by_bt.get(bt.backtest_id, []),
+                    "equity_curve": bt.equity_curve,
+                    "created_at": bt.created_at.isoformat(),
+                    "completed_at": bt.completed_at.isoformat() if bt.completed_at else None,
+                }
+            )
         return backtests
-
     except Exception as e:
         logger.error(f"Error fetching user backtests: {e}", exc_info=True)
         raise HTTPException(

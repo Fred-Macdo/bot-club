@@ -175,9 +175,9 @@ const StrategyBuilderInterface = () => {
           
         case 'bollinger_bands':
           indicatorValues.push(
-            `upperband`,
-            `middleband`,
-            `lowerband`
+            `bb_upper`,
+            `bb_middle`,
+            `bb_lower`
           );
           break;
           

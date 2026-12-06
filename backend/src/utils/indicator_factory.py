@@ -102,30 +102,37 @@ class IndicatorFactory:
 
     def calculate_macd(self, fast_period=12, slow_period=26, signal_period=9):
         """
-        Calculate Moving Average Convergence Divergence (MACD)
+        Calculate Moving Average Convergence Divergence (MACD).
 
-        Args:
-            fast_period: Fast period for MACD
-            slow_period: Slow period for MACD
-            signal_period: Signal period for MACD
+        Returns a DataFrame transformer callable so that the three-step
+        calculation (MACD line → signal → histogram) can be applied
+        sequentially without depending on polars-talib struct field names.
+
+        Produces columns: macd_line, macd_signal, macd_hist
+        (and their _prev variants via _calculate_previous_values).
         """
-        # Compute the struct once, then unnest the fields.
-        # Using a two-step approach avoids the Polars ShapeError that occurs
-        # when mixing struct.field().over() with other grouped expressions.
-        struct_expr = (
-            pl.col("close")
-            .ta.macd(fast_period, slow_period, signal_period)
-            .alias("_macd_struct")
-        )
-        return (
-            "_macd_struct",
-            struct_expr,
-            {
-                "macd": "macd",
-                "macdsignal": "macd_signal",
-                "macdhist": "macd_hist",
-            },
-        )
+        def _compute(df: pl.DataFrame) -> pl.DataFrame:
+            # Step 1: MACD line = EMA(fast) − EMA(slow)
+            # ewm_mean(span=N) uses alpha = 2/(N+1), matching TA-Lib EMA.
+            df = df.with_columns(
+                (
+                    pl.col("close").ewm_mean(span=fast_period, adjust=False)
+                    - pl.col("close").ewm_mean(span=slow_period, adjust=False)
+                ).alias("macd_line")
+            )
+            # Step 2: Signal line = EMA(macd_line, signal_period)
+            df = df.with_columns(
+                pl.col("macd_line")
+                .ewm_mean(span=signal_period, adjust=False)
+                .alias("macd_signal")
+            )
+            # Step 3: Histogram = macd_line − macd_signal
+            df = df.with_columns(
+                (pl.col("macd_line") - pl.col("macd_signal")).alias("macd_hist")
+            )
+            return df
+
+        return _compute
 
     def calculate_bollinger_bands(self, period, std):
         """
@@ -243,12 +250,16 @@ class IndicatorFactory:
             "vwap": lambda params: self.calculate_vwap(params["period"]),
         }
 
-        # Collect simple (scalar) expressions and struct-based indicators separately.
-        # Struct-returning indicators (MACD, BBands) must be applied in their own
+        # Collect simple (scalar) expressions, struct-based indicators, and
+        # DataFrame-transformer callables separately.
+        # Struct-returning indicators (BBands) must be applied in their own
         # with_columns step to avoid Polars ShapeError when mixing grouped
         # struct expressions with other grouped expressions.
+        # Transformer callables (MACD) allow sequential multi-step calculations
+        # where later columns depend on earlier ones being materialised first.
         simple_expressions = []
-        struct_indicators = []  # list of (tag, struct_expr, field_rename_map)
+        struct_indicators = []   # list of (tag, struct_expr, field_rename_map)
+        df_transformers = []     # list of (df: pl.DataFrame) -> pl.DataFrame
 
         # Process each indicator
         for indicator_key, indicator_params in self.params.items():
@@ -260,7 +271,9 @@ class IndicatorFactory:
             if base_name in indicator_methods:
                 result = indicator_methods[base_name](indicator_params)
                 # Struct-returning indicators return a tuple (tag, expr, field_map)
-                if isinstance(result, tuple) and len(result) == 3:
+                if callable(result):
+                    df_transformers.append(result)
+                elif isinstance(result, tuple) and len(result) == 3:
                     struct_indicators.append(result)
                 elif isinstance(result, list):
                     simple_expressions.extend(result)
@@ -295,7 +308,16 @@ class IndicatorFactory:
                 if temp_col in self.df.columns:
                     self.df = self.df.drop(temp_col)
 
-        if simple_expressions or struct_indicators:
+        # 3. Apply DataFrame transformers (e.g. MACD: sequential EWM steps)
+        for transformer in df_transformers:
+            try:
+                self.df = transformer(self.df)
+            except Exception as e:
+                logger.warning(
+                    f"Skipping DataFrame transformer indicator (data may be too short): {e}"
+                )
+
+        if simple_expressions or struct_indicators or df_transformers:
             self.df = self._calculate_previous_values()
         return self.df
 

@@ -1,14 +1,16 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.responses import RedirectResponse, JSONResponse
-from pymongo.database import Database
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 import httpx
 import os
-from bson import ObjectId
+import uuid
 
 from pydantic import BaseModel, Field
 
 from ..dependencies import get_db, get_current_user_from_token
+from ..database.orm_models import UserORM
 from ..models.user import UserCreate, UserInDB, UserProfile, Token
 from ..crud.user import (
     create_user,
@@ -17,7 +19,6 @@ from ..crud.user import (
     create_user_from_google,
 )
 from ..utils.security import verify_password, create_access_token, get_password_hash
-from ..utils.db_executor import run_db_operation
 from ..config import GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI
 
 router = APIRouter()
@@ -52,7 +53,7 @@ def _clear_auth_cookie(response: Response):
 
 
 @router.post("/register", response_model=UserProfile)
-async def register_user(user: UserCreate, db: Database = Depends(get_db)):
+async def register_user(user: UserCreate, db: AsyncSession = Depends(get_db)):
     """Register a new user"""
     try:
         # Check if user already exists by email
@@ -90,7 +91,7 @@ async def register_user(user: UserCreate, db: Database = Depends(get_db)):
 
 @router.post("/token", response_model=Token)
 async def login_for_access_token(
-    form_data: OAuth2PasswordRequestForm = Depends(), db: Database = Depends(get_db)
+    form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)
 ):
     """Authenticate user and return access token"""
     try:  # Try to get user by username or email
@@ -163,7 +164,7 @@ async def google_login(redirect_uri: str, state: str):
 
 
 @router.get("/google/callback")
-async def google_callback(code: str, db: Database = Depends(get_db)):
+async def google_callback(code: str, db: AsyncSession = Depends(get_db)):
     """
     Handle Google OAuth callback and exchange code for token
 
@@ -277,7 +278,7 @@ class ChangePasswordRequest(BaseModel):
 async def change_password(
     body: ChangePasswordRequest,
     current_user: UserInDB = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     """Change the current user's password."""
     if not verify_password(body.current_password, current_user.hashed_password):
@@ -286,9 +287,11 @@ async def change_password(
             detail="Incorrect current password",
         )
     hashed = get_password_hash(body.new_password)
-    await run_db_operation(
-        db.user.update_one,
-        {"_id": ObjectId(current_user.id)},
-        {"$set": {"hashed_password": hashed}},
+    result = await db.execute(
+        select(UserORM).where(UserORM.id == uuid.UUID(str(current_user.id)))
     )
+    orm_user = result.scalar_one_or_none()
+    if orm_user:
+        orm_user.hashed_password = hashed
+        await db.commit()
     return {"message": "Password updated"}

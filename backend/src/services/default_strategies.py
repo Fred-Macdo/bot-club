@@ -1,12 +1,10 @@
 # backend/services/default_strategies.py
-from datetime import datetime, timezone
-import hashlib
-import json
+from typing import Any, Dict, List
 
-from pymongo.database import Database
-from typing import Dict, Any, List
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..utils.db_executor import run_db_operation
+from ..database.orm_models import DefaultStrategyORM
 
 # Default strategies configuration
 DEFAULT_STRATEGIES = [
@@ -50,10 +48,10 @@ DEFAULT_STRATEGIES = [
             "start_date": "2024-01-01",
             "end_date": "2024-12-31",
             "entry_conditions": [
-                {"indicator": "close", "comparison": "below", "value": "lowerband"}
+                {"indicator": "close", "comparison": "below", "value": "bb_lower"}
             ],
             "exit_conditions": [
-                {"indicator": "close", "comparison": "above", "value": "middleband"}
+                {"indicator": "close", "comparison": "above", "value": "bb_middle"}
             ],
             "risk_management": {
                 "position_sizing_method": "risk_based",
@@ -101,54 +99,47 @@ DEFAULT_STRATEGIES = [
 ]
 
 
-async def initialize_default_strategies(db: Database) -> None:
+async def initialize_default_strategies(db: AsyncSession) -> None:
     """
-    Initialize default strategies in the database.
-    This function ensures that default strategies are created only once.
+    Initialize default strategies in PostgreSQL.
+    Ensures default strategies are created only once.
     """
-    default_strategies_collection = db["default_strategies"]
-
     for strategy in DEFAULT_STRATEGIES:
-        # Check if this default strategy already exists using its unique key
-        existing = await run_db_operation(
-            default_strategies_collection.find_one, {"key": strategy["key"]}
-        )
-
-        if not existing:
-            # Strategy doesn't exist, so create it
-            await run_db_operation(
-                default_strategies_collection.insert_one,
-                {
-                    **strategy,
-                    "created_at": datetime.now(tz=timezone.utc),
-                    "updated_at": datetime.now(tz=timezone.utc),
-                    "version": "1.0",  # Version tracking for future updates
-                },
+        result = await db.execute(
+            select(DefaultStrategyORM).where(
+                DefaultStrategyORM.template_name == strategy["name"]
             )
+        )
+        existing = result.scalar_one_or_none()
+        if not existing:
+            orm_obj = DefaultStrategyORM(
+                template_name=strategy["name"],
+                template_description=strategy["description"],
+                yaml_config=strategy["config"],
+            )
+            db.add(orm_obj)
             print(f"Created default strategy: {strategy['name']}")
-        else:
-            # Strategy exists, check if it needs updating (optional)
-            # You could implement version checking here if needed
-            print(f"Default strategy already exists: {strategy['name']}")
+    await db.commit()
 
 
-async def get_default_strategies_from_db(db: Database) -> List[Dict[str, Any]]:
+async def get_default_strategies_from_db(db: AsyncSession) -> List[Dict[str, Any]]:
     """
-    Retrieve all default strategies from the database.
-    These are templates that users can view but not modify.
+    Retrieve all default strategies from PostgreSQL.
     """
-    default_strategies_collection = db["default_strategies"]
+    result = await db.execute(select(DefaultStrategyORM))
+    rows = result.scalars().all()
     strategies = []
-
-    cursor = default_strategies_collection.find({})
-    raw_strategies = await run_db_operation(list, cursor)
-
-    for strategy in raw_strategies:
-        # Remove MongoDB-specific fields that shouldn't be exposed
-        # strategy.pop("_id", None)
-        strategy.pop("key", None)  # Hide internal key from frontend
-        strategies.append(strategy)
-
+    for row in rows:
+        strategies.append(
+            {
+                "_id": str(row.id),
+                "id": str(row.id),
+                "name": row.template_name,
+                "description": row.template_description or "",
+                "config": row.yaml_config,
+                "created_at": row.created_at,
+            }
+        )
     return strategies
 
 

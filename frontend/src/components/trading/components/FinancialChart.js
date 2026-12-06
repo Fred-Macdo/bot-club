@@ -90,7 +90,12 @@ const FinancialChart = ({ data, indicatorCols, overlay, groupName, symbol, heigh
     scaleType: 'time',
     valueFormatter: (d) =>
       d instanceof Date
-        ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        ? d.toLocaleString([], {
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          })
         : '',
   }];
 

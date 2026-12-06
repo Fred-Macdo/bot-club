@@ -1,350 +1,165 @@
 # Bot Club - Algorithmic Trading Platform
 
-A full-stack algorithmic trading platform built with the FARM stack (FastAPI, React, MongoDB, Docker) that enables users to create, backtest, and manage trading strategies with real-time market data integration. The platform features a microservices architecture with separate backend services for enhanced backtesting and trading operations.
+A full-stack algorithmic trading platform built with **FastAPI**, **React**, **PostgreSQL**, **Procrastinate**, and **Docker** that enables users to build, backtest, and deploy live/paper trading strategies with real-time market data and WebSocket streaming.
 
 ## 🚀 Features
 
 ### Authentication & User Management
-- Secure JWT-based authentication
-- User registration and login
-- Protected routes and role-based access
-- Profile management with personal information and preferences
+- Secure JWT-based authentication (OAuth2 password flow)
+- User registration, login, and profile management
+- Encrypted Alpaca API key storage (`Fernet` / `CONFIG_ENCRYPTION_KEY`) for paper and live accounts
 
 ### Trading Strategy Development
-- Interactive strategy builder with visual components
-- Real-time strategy backtesting engine
-- Strategy performance analytics and metrics
-- Save and manage multiple trading strategies
-- Strategy sharing and collaboration (planned)
-
-### Market Data Integration
-- Real-time market data feeds via Alpaca API, Polygon API or Yahoo Finance API.
-- Historical price data analysis
-- Multiple asset class support (stocks, crypto, forex)
-- Technical indicator calculations using Polars TA
-
-### Portfolio Management
-- Real-time portfolio tracking
-- Performance metrics and analytics
-- Trade history and reporting
-- Risk management tools
+- Interactive visual strategy builder with YAML import/export and default templates
+- Technical indicator calculations powered by Polars
+- Multi-asset support (Crypto 24/7 and US Equities with regular/extended market hours scheduling)
+- Risk management (risk-based, ATR-based, percentage, fixed position sizing, stop-loss, take-profit, and DCA)
 
 ### Enhanced Backtesting
-- Multi-timeframe backtesting capabilities
-- Advanced technical indicators
-- Real-time backtest monitoring
-- Comprehensive performance metrics
+- Asynchronous backtesting engine executed via Procrastinate worker queues
+- Real-time backtest progress and log streaming over WebSockets
+- Comprehensive performance metrics (Sharpe ratio, max drawdown, win rate, equity curve, completed trades)
+
+### Live & Paper Trading Engine
+- Unified `LiveStrategyRunner` executing against the Alpaca Trading & Market Data APIs
+- Cooperative stop/shutdown via PostgreSQL `stop_requested` flag and automatic stale-session recovery
+- Persistent portfolio state (`strategy_portfolios`, `position_lots`, `completed_trades`, `equity_curve`) with crash recovery and broker position reconciliation
+- Periodic Procrastinate cron dispatcher (`dispatch_scheduled_stock_sessions`) for market-hours stock strategies
+- Real-time WebSocket updates (`/ws/task/{task_id}`) backed by PostgreSQL `session_events` and `LISTEN`/`NOTIFY`
 
 ## 🏗️ Project Structure
 
 ```
-bot-club/
-├── backend/                 # FastAPI backend application
+app/
+├── backend/                     # FastAPI backend & Procrastinate worker
 │   ├── src/
-│   │   ├── main.py         # FastAPI application entry point
-│   │   ├── models/         # Pydantic models and schemas
-│   │   │   ├── user.py     # User models (UserCreate, UserInDB, UserProfile)
-│   │   │   ├── strategy.py # Strategy models and schemas
-│   │   │   └── trading.py  # Trading and portfolio models
-│   │   ├── routes/         # API route handlers
-│   │   │   ├── auth.py     # Authentication endpoints
-│   │   │   ├── users.py    # User profile management
-│   │   │   ├── strategies.py # Strategy CRUD operations
-│   │   │   ├── trading.py  # Trading operations
-│   │   │   └── market.py   # Market data endpoints
-│   │   ├── crud/           # Database operations
-│   │   │   ├── user.py     # User database operations
-│   │   │   └── strategy.py # Strategy database operations
-│   │   ├── services/       # Business logic services
-│   │   │   ├── backtest.py # Backtesting engine
-│   │   │   └── market_data.py # Market data service
-│   │   ├── utils/          # Utility functions
-│   │   │   └── security.py # JWT and password hashing
-│   │   ├── database/       # Database configuration
-│   │   │   └── client.py   # MongoDB connection
-│   │   └── dependencies.py # FastAPI dependencies
-│   ├── .env               # Environment variables
-│   ├── requirements.txt   # Python dependencies
-│   └── Dockerfile         # Backend container configuration
-├── frontend/              # React frontend application
+│   │   ├── main.py              # FastAPI application entry point & WebSocket endpoint
+│   │   ├── worker.py            # Procrastinate worker app configuration
+│   │   ├── config.py            # Environment & PostgreSQL connection config
+│   │   ├── dependencies.py      # Auth & async DB session dependencies
+│   │   ├── database/
+│   │   │   ├── client.py        # Async & sync SQLAlchemy engines/sessions
+│   │   │   └── orm_models.py    # PostgreSQL ORM models (13 app tables)
+│   │   ├── models/              # Pydantic schemas (user, strategy, backtest, trading_session, portfolio)
+│   │   ├── crud/                # Database access helpers
+│   │   ├── routes/              # FastAPI routers (auth, user, user_config, strategy, backtest, trading)
+│   │   ├── services/
+│   │   │   ├── backtest/        # BacktestRunner engine
+│   │   │   ├── data_retrieval/  # Alpaca, Polygon, and Yahoo Finance data providers
+│   │   │   └── trading/         # AlpacaTradingClient & LiveStrategyRunner
+│   │   ├── tasks/               # Procrastinate background tasks & periodic dispatchers
+│   │   └── utils/               # Indicators, condition checker, portfolio persistence, WebSocket manager
+│   ├── requirements.txt
+│   └── Dockerfile
+├── frontend/                    # React 18 + Material-UI frontend
 │   ├── src/
-│   │   ├── components/    # React components
-│   │   │   ├── common/    # Shared components (Sidebar, Navbar)
-│   │   │   ├── auth/      # Authentication components
-│   │   │   ├── account/   # User profile components
-│   │   │   ├── strategies/ # Strategy builder components
-│   │   │   ├── trading/   # Trading dashboard components
-│   │   │   └── router/    # Routing and protection
-│   │   ├── api/           # API client and services
-│   │   │   ├── Client.js  # Main API client with authentication
-│   │   │   └── AlpacaService.js # Trading service integration
-│   │   ├── contexts/      # React contexts
-│   │   │   ├── AuthContext.js # Authentication state
-│   │   │   ├── StrategyContext.js # Strategy state
-│   │   │   └── AlpacaContext.js # Trading state
-│   │   └── App.js         # Main React application
-│   ├── package.json       # Node.js dependencies
-│   └── Dockerfile         # Frontend container configuration
-├── docker-compose.yml     # Multi-container orchestration
-└── README.md             # Project documentation
+│   │   ├── api/                 # API client & endpoint wrappers (Client.js)
+│   │   ├── components/          # Auth, dashboard, strategy builder, backtest, trading UI
+│   │   ├── context/             # AuthContext, StrategyContext, AlpacaContext, DeployedStrategyContext
+│   │   └── utils/               # API/WebSocket URL helpers
+│   ├── package.json
+│   ├── Dockerfile
+│   └── Dockerfile.prod
+├── nginx/                       # Reverse proxy & TLS config templates
+├── certbot/                     # Let's Encrypt initialization scripts
+├── terraform/                   # AWS EC2/infrastructure IaC
+├── docker-compose.yml           # Local development stack (backend, worker, frontend, postgres)
+└── docker-compose.prod.yml      # Production stack with Nginx & Certbot
 ```
 
 ## 🛠️ Technology Stack
 
-### Backend
-- **FastAPI**: Modern Python web framework with automatic API documentation
-- **MongoDB**: NoSQL database for flexible data storage
-- **PyMongo**: MongoDB driver for Python
-- **JWT**: JSON Web Tokens for secure authentication
-- **Pydantic**: Data validation and serialization
-- **CORS**: Cross-origin resource sharing support
+### Backend & Worker
+- **FastAPI** + **Uvicorn**: Async REST API and WebSocket server
+- **Procrastinate**: PostgreSQL-backed background task queue (`live_trading`, `paper_trading`, `backtesting`) and periodic cron scheduler
+- **SQLAlchemy 2.0** (`asyncpg` + `psycopg`): Async API queries and sync worker persistence
+- **Polars**: High-performance DataFrame engine for OHLCV data and technical indicators
+- **Alpaca / Polygon / yFinance**: Market data and order execution
+- **Pydantic & PyJWT**: Request/response validation and JWT authentication
 
 ### Frontend
-- **React 18**: Modern JavaScript library for building user interfaces
-- **Material-UI (MUI)**: React component library with Google's Material Design
-- **React Router**: Declarative routing for React applications
-- **Context API**: State management for authentication and app state
-- **Fetch API**: HTTP client for API communication
+- **React 18** + **Material-UI (MUI)** + **MUI X DataGrid**
+- **React Router v6**: Protected routing and navigation
+- **Context API**: `AuthContext`, `StrategyContext`, `AlpacaContext`, and `DeployedStrategyContext` (dual paper/live state + WebSocket streaming)
 
-### Database
-- **MongoDB**: Document-based NoSQL database
-- **Collections**: `user`, `strategy`, `trade`, `backtest`, `user_config`
-- **Indexes**: Optimized queries for user data and strategy lookups
+### Database & Messaging
+- **PostgreSQL 16**: Single source of truth for application data, job queues, and real-time event streaming (`session_events` + `LISTEN`/`NOTIFY`)
 
 ## 🚀 Getting Started
 
 ### Prerequisites
+- **Docker & Docker Compose** (recommended)
+- Or locally: **Python 3.11+**, **Node.js 18+**, and **PostgreSQL 16**
 
-- **Node.js** (v16 or higher)
-- **Python** (3.9 or higher)
-- **MongoDB** (local installation or MongoDB Atlas)
-- **Docker & Docker Compose** (optional, for containerized deployment)
+### Running with Docker Compose (Recommended)
 
-### Environment Setup
+```bash
+# Build and start all services (backend, worker, frontend, postgres)
+docker compose up --build
 
-1. **Clone the repository:**
-   ```bash
-   git clone <repository-url>
-   cd bot-club
-   ```
+# Or run in detached mode
+docker compose up -d --build
+```
 
-2. **Backend Setup:**
-   ```bash
-   cd backend
-   
-   # Create virtual environment
-   python -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   
-   # Install dependencies
-   pip install -r requirements.txt
-   
-   # Create .env file
-   cp .env.example .env
-   # Edit .env with your configuration
-   ```
+Services will be available at:
+- **Frontend**: http://localhost:3000
+- **Backend API**: http://localhost:8000
+- **API Documentation (Swagger)**: http://localhost:8000/docs
+- **PostgreSQL**: `localhost:5432`
 
-3. **Frontend Setup:**
-   ```bash
-   cd frontend
-   
-   # Install dependencies
-   npm install
-   
-   # Create environment file
-   cp .env.example .env.local
-   # Edit .env.local with your configuration
-   ```
+### Environment Variables
 
-### Configuration
-
-#### Backend Environment Variables (`.env`)
+#### Backend (`backend/.env`)
 ```env
-# JWT Configuration
-JWT_SECRET_KEY=your-super-secret-jwt-key-change-this-in-production
-
-# MongoDB Configuration
-LOCAL_DB=true
-MONGO_URL=mongodb://localhost:27017/bot_club_db
-MONGO_DB_NAME=bot_club_db
-
-# For production with MongoDB Atlas
-MONGO_CONNECTION_STRING=mongodb+srv://username:password@cluster.mongodb.net/
-MONGO_USERNAME=your-username
-MONGO_PASSWORD=your-password
-
-# Environment
+DATABASE_URL=postgresql://postgres:postgres@postgres:5432/bot_club_db
+JWT_SECRET_KEY=your-super-secret-jwt-key
+CONFIG_ENCRYPTION_KEY=your-fernet-encryption-key
 ENVIRONMENT=development
 ```
 
-#### Frontend Environment Variables (`.env.local`)
+#### Frontend (`frontend/.env.local`)
 ```env
-REACT_APP_API_BASE_URL=http://localhost:8000
-REACT_APP_ENVIRONMENT=development
+REACT_APP_API_URL=http://localhost:8000
 ```
 
-### Running the Application
+## 📚 Key API & WebSocket Endpoints
 
-#### Option 1: Local Development
+### Authentication & User
+- `POST /api/auth/register` - Register a new user
+- `POST /api/auth/token` - Login and obtain JWT access token
+- `GET /api/user/me` - Get current user profile
+- `GET /api/user-config/` / `PUT /api/user-config/` - Manage encrypted Alpaca API keys
 
-1. **Start MongoDB:**
-   ```bash
-   # If using local MongoDB
-   mongod
-   
-   # Or start MongoDB service
-   brew services start mongodb/brew/mongodb-community  # macOS
-   sudo systemctl start mongod  # Linux
-   ```
+### Strategies & Backtesting
+- `GET /api/strategy/user_strategies` - List user strategies
+- `GET /api/strategy/default` - List default strategy templates
+- `POST /api/strategy/` / `PUT /api/strategy/{id}` / `DELETE /api/strategy/{id}` - Strategy CRUD
+- `POST /api/backtest/run` - Queue a backtest job on Procrastinate
+- `GET /api/backtest/{backtest_id}` - Fetch backtest results and trades
 
-2. **Start the Backend:**
-   ```bash
-   cd backend
-   source venv/bin/activate
-   uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
-   ```
+### Live & Paper Trading
+- `POST /api/trading/run` - Deploy a paper or live strategy (auto-recovers stale `stopping` sessions)
+- `POST /api/trading/stop` - Cooperatively stop a running/pending/scheduled strategy via `stop_requested`
+- `GET /api/trading/active` - List active, pending, and scheduled sessions with health status
+- `GET /api/trading/session/{strategy_id}` - Fetch session details and saved portfolio state
+- `WS /ws/task/{task_id}` - Real-time logs, positions, equity curve, and portfolio snapshots
 
-3. **Start the Frontend:**
-   ```bash
-   cd frontend
-   npm start
-   ```
+## 📊 PostgreSQL Schema
 
-4. **Access the Application:**
-   - Frontend: http://localhost:3000
-   - Backend API: http://localhost:8000
-   - API Documentation: http://localhost:8000/docs
-
-#### Option 2: Docker Deployment
-
-```bash
-# Build and run with Docker Compose
-docker-compose up --build
-
-# Run in detached mode
-docker-compose up -d --build
-```
-
-## 📚 API Documentation
-
-### Authentication Endpoints
-- `POST /api/auth/register` - User registration
-- `POST /api/auth/token` - User login (OAuth2 compatible)
-
-### User Management
-- `GET /api/users/me` - Get current user profile
-- `PUT /api/users/me` - Update user profile
-
-### Strategy Management
-- `GET /api/strategies/` - List user strategies
-- `POST /api/strategies/` - Create new strategy
-- `GET /api/strategies/{id}` - Get strategy details
-- `PUT /api/strategies/{id}` - Update strategy
-- `DELETE /api/strategies/{id}` - Delete strategy
-- `POST /api/strategies/{id}/backtest` - Run strategy backtest
-
-### Trading Operations
-- `GET /api/trading/portfolio` - Get portfolio overview
-- `GET /api/trading/positions` - Get active positions
-- `GET /api/trading/history` - Get trading history
-
-### Market Data
-- `GET /api/market/data` - Get market data for symbols
-- `GET /api/market/symbols` - Get available trading symbols
-
-## 🏃‍♂️ Development Workflow
-
-### Adding New Features
-
-1. **Backend Development:**
-   - Add models in `backend/src/models/`
-   - Create CRUD operations in `backend/src/crud/`
-   - Implement API routes in `backend/src/routes/`
-   - Add business logic in `backend/src/services/`
-
-2. **Frontend Development:**
-   - Create components in `frontend/src/components/`
-   - Add API calls in `frontend/src/api/`
-   - Implement state management with Context API
-   - Add routing in `frontend/src/router/`
-
-### Testing
-
-```bash
-# Backend testing
-cd backend
-python -m pytest
-
-# Frontend testing
-cd frontend
-npm test
-```
-
-### Code Quality
-
-```bash
-# Backend formatting
-black backend/src/
-flake8 backend/src/
-
-# Frontend formatting
-cd frontend
-npm run format
-npm run lint
-```
+- `users` & `user_configs`: User accounts and encrypted broker credentials
+- `strategies` & `default_strategies`: User-created and template trading strategies
+- `backtests` & `backtest_trades`: Backtest metadata, metrics, and simulated trades
+- `trading_sessions`: Deployment lifecycle (`pending`, `active`, `stopping`, `stopped`, `scheduled`, `completed`, `error`), `stop_requested` flag, and heartbeat/iteration tracking
+- `strategy_portfolios`, `position_lots`, `completed_trades`, `portfolio_snapshots`, `equity_curve`: Full live/paper portfolio state and trade history
+- `session_events`: Persisted WebSocket event log with `pg_notify` fan-out
+- `procrastinate_*`: Procrastinate job queue, worker, and periodic schedule tables
 
 ## 🔒 Security Features
 
-- **JWT Authentication**: Secure token-based authentication
-- **Password Hashing**: PBKDF2 with SHA-256 for password security
-- **CORS Protection**: Configured cross-origin resource sharing
-- **Input Validation**: Pydantic models for request validation
-- **Protected Routes**: Frontend route protection based on authentication
-- **Environment Variables**: Sensitive data stored in environment files
-
-## 📊 Database Schema
-
-### Users Collection
-```javascript
-{
-  _id: ObjectId,
-  userName: String,
-  email: String,
-  firstName: String,
-  lastName: String,
-  hashed_password: String,
-  phone: String,
-  address: {
-    addressLine1: String,
-    addressLine2: String,
-    city: String,
-    state: String,
-    zipCode: String
-  },
-  timezone: String,
-  bio: String,
-  profileImage: String,
-  role: String,
-  isActive: Boolean,
-  createdAt: Date
-}
-```
-
-### Strategies Collection
-```javascript
-{
-  _id: ObjectId,
-  userId: ObjectId,
-  name: String,
-  description: String,
-  strategyType: String,
-  parameters: Object,
-  status: String,
-  createdAt: Date,
-  updatedAt: Date,
-  backtestResults: Array
-}
-```
+- **JWT Authentication**: Stateless bearer-token authentication for REST and WebSocket connections
+- **Credential Encryption**: Alpaca API keys encrypted at rest with Fernet (`CONFIG_ENCRYPTION_KEY`)
+- **Password Hashing**: PBKDF2-SHA256 password hashing
+- **CORS & Input Validation**: Strict Pydantic schemas and environment-configured CORS origins
 
 ## 🤝 Contributing
 
@@ -357,21 +172,3 @@ npm run lint
 ## 📝 License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 🆘 Support
-
-For support and questions:
-- Create an issue in the GitHub repository
-- Check the API documentation at `/docs` endpoint
-- Review the frontend console for debugging information
-
-## 🗺️ Roadmap
-
-- [ ] Advanced backtesting with multiple timeframes
-- [ ] Real-time trading execution
-- [ ] Strategy marketplace and sharing
-- [ ] Advanced risk management tools
-- [ ] Mobile application
-- [ ] Integration with multiple brokers
-- [ ] Machine learning strategy optimization
-- [ ] Social trading features

@@ -36,14 +36,12 @@ const Row = ({ row, strategy }) => {
     let timestamps = [];
     let values = [];
     let cash = [];
-    let positions_value = [];
 
     // Case 1: Columnar format (Object with Arrays) - what the component originally expected
     if (curve.timestamps && Array.isArray(curve.timestamps)) {
         timestamps = curve.timestamps;
         values = curve.values;
         cash = curve.cash;
-        positions_value = curve.positions_value;
     } 
     // Case 2: Row-based format (Array of Objects) - standard from backend/mongo
     else if (Array.isArray(curve)) {
@@ -59,7 +57,6 @@ const Row = ({ row, strategy }) => {
         timestamps = sortedCurve.map(pt => pt.timestamp || pt.date || pt.time);
         values = sortedCurve.map(pt => pt.equity || pt.value || pt.total);
         cash = sortedCurve.map(pt => pt.cash || 0);
-        positions_value = sortedCurve.map(pt => pt.positions_value || (pt.equity - pt.cash) || 0);
     } 
     else {
         return null;
@@ -88,15 +85,6 @@ const Row = ({ row, strategy }) => {
           mode: 'lines',
           name: 'Cash',
           line: { color: theme.palette.secondary.main, width: 1 },
-          showlegend: true
-        },
-        {
-          x: timestamps,
-          y: positions_value,
-          type: 'scatter',
-          mode: 'lines',
-          name: 'Positions Value',
-          line: { color: theme.palette.success.main, width: 1 },
           showlegend: true
         }
       ],

@@ -1,10 +1,10 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, BeforeValidator
 from datetime import date, datetime, timezone
-# import uuid
-
 from typing import List, Optional, Dict, Any
-from bson import ObjectId
-from ..utils.mongo_helpers import PyObjectId
+from typing_extensions import Annotated
+import uuid
+
+PyObjectId = Annotated[str, BeforeValidator(lambda v: str(v) if v is not None else str(uuid.uuid4()))]
 
 
 class BacktestRunRequest(BaseModel):
@@ -114,8 +114,8 @@ class Backtest(BaseModel):
 
     class Config:
         validate_by_name = True
+        from_attributes = True
         arbitrary_types_allowed = True
-        json_encoders = {ObjectId: str}
 
 
 class BacktestCreate(BaseModel):
@@ -180,7 +180,6 @@ class BacktestExecution(BaseModel):
     class Config:
         populate_by_name = True
         arbitrary_types_allowed = True
-        json_encoders = {ObjectId: str}
 
 
 class BacktestStatus(BaseModel):

@@ -74,7 +74,7 @@ jobs:
         with:
           image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:latest
           format: table
-          exit-code: 0          # warn only; set to 1 to block on critical
+          exit-code: 1
           severity: CRITICAL,HIGH
         env:
           TRIVY_USERNAME: ${{ github.actor }}
@@ -88,44 +88,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ── Option A: SSH deploy to a VM ──────────────────────
-      # Uncomment and configure when your production server is ready.
-      #
-      # - name: Deploy via SSH
-      #   uses: appleboy/ssh-action@v1
-      #   with:
-      #     host: ${{ secrets.PROD_HOST }}
-      #     username: ${{ secrets.PROD_USER }}
-      #     key: ${{ secrets.PROD_SSH_KEY }}
-      #     script: |
-      #       cd /opt/bot-club
-      #       export IMAGE_TAG=${{ github.ref_name }}
-      #       docker compose -f docker-compose.prod.yml pull
-      #       docker compose -f docker-compose.prod.yml up -d --remove-orphans
-      #       docker image prune -f
-
-      # ── Placeholder until infra is provisioned ────────────
-      - name: Deploy (placeholder)
-        run: |
-          echo "========================================="
-          echo "  Production deploy – ${{ github.ref_name }}"
-          echo "========================================="
-          echo ""
-          echo "Images:"
-          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:${{ github.ref_name }}"
-          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-frontend:${{ github.ref_name }}"
-          echo ""
-          echo "To activate:"
-          echo "  1. Add PROD_HOST, PROD_USER, PROD_SSH_KEY secrets"
-          echo "  2. Create docker-compose.prod.yml with production overrides"
-          echo "  3. Uncomment the SSH deploy step above"
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.PROD_HOST }}
+          username: ${{ secrets.PROD_USER }}
+          key: ${{ secrets.PROD_SSH_KEY }}
+          script: |
+            cd /opt/bot-club
+            export DOMAIN=${{ secrets.PROD_DOMAIN }}
+            export IMAGE_TAG=${{ github.ref_name }}
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --remove-orphans
+            docker image prune -f
 
   # ── Post-deploy smoke test ───────────────────────────────
   smoke-test:
     needs: deploy
     runs-on: ubuntu-latest
-    # Only run when actual deploy is wired up
-    if: false
+    if: ${{ secrets.PROD_URL != '' }}
     steps:
       - name: Health check – backend
         run: |

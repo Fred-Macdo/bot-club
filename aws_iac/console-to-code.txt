@@ -1,0 +1,9 @@
+# DEPRECATED — this file is a one-time CLI transcript with hardcoded IDs and
+# a security flaw (SSH open to 0.0.0.0/0). Infrastructure is now managed via
+# Terraform in ../terraform/. See terraform/terraform.tfvars.example to get started.
+#
+# Original transcript preserved below for reference only.
+
+aws ec2 create-security-group --group-name 'launch-wizard-1' --description 'launch-wizard-1 created 2026-04-19T23:51:54.961Z' --vpc-id 'vpc-08df13321390fd3f0' 
+aws ec2 authorize-security-group-ingress --group-id 'sg-preview-1' --ip-permissions '{"IpProtocol":"tcp","FromPort":22,"ToPort":22,"IpRanges":[{"CidrIp":"0.0.0.0/0"}]}' '{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"IpRanges":[{"CidrIp":"0.0.0.0/0"}]}' '{"IpProtocol":"tcp","FromPort":80,"ToPort":80,"IpRanges":[{"CidrIp":"0.0.0.0/0"}]}' 
+aws ec2 run-instances --image-id 'ami-04680790a315cd58d' --instance-type 't3.medium' --key-name 'freddy-mac-nova' --block-device-mappings '{"DeviceName":"/dev/sda1","Ebs":{"Encrypted":false,"DeleteOnTermination":true,"SnapshotId":"snap-0b2c426db6335afae","VolumeSize":20,"VolumeType":"gp2"}}' --network-interfaces '{"AssociatePublicIpAddress":true,"DeviceIndex":0,"Groups":["sg-preview-1"]}' --monitoring '{"Enabled":true}' --credit-specification '{"CpuCredits":"unlimited"}' --tag-specifications '{"ResourceType":"instance","Tags":[{"Key":"Name","Value":"botclub-test-server"}]}' --metadata-options '{"HttpEndpoint":"enabled","HttpPutResponseHopLimit":2,"HttpTokens":"required"}' --private-dns-name-options '{"HostnameType":"ip-name","EnableResourceNameDnsARecord":true,"EnableResourceNameDnsAAAARecord":false}' --maintenance-options '{"AutoRecovery":"default"}' --count '1' 

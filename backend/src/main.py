@@ -14,118 +14,48 @@ load_dotenv(dotenv_path=env_path)
 from fastapi import FastAPI, WebSocket  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from contextlib import asynccontextmanager  # noqa: E402
-from pymongo import MongoClient  # noqa: E402
-from pymongo.database import Database  # noqa: E402
 
 from .routes import auth, user, user_config, strategy, backtest_routes, trading_routes  # noqa: E402
-from .database.client import db_client  # noqa: E402
-from .utils.redis_client import redis_client  # noqa: E402
+from .database.client import AsyncSessionLocal, check_db_health, close_db, init_db  # noqa: E402
 from .utils.websocket_manager import websocket_manager  # noqa: E402
 from .services.default_strategies import initialize_default_strategies  # noqa: E402
-
-# Global database client
-mongo_client: MongoClient | None = None
-database: Database | None = None
-
-
-def _ensure_indexes(db: Database):
-    """Create MongoDB indexes for frequently queried collections."""
-    from pymongo import ASCENDING
-
-    db.user.create_index("email", unique=True, background=True)
-    db.user.create_index("userName", unique=True, background=True)
-    db.strategy.create_index("user_id", background=True)
-    db.trading_sessions.create_index(
-        [
-            ("strategy_id", ASCENDING),
-            ("user_id", ASCENDING),
-            ("config.mode", ASCENDING),
-        ],
-        background=True,
-    )
-    db.trading_sessions.create_index("task_id", background=True)
-    db.trading_sessions.create_index(
-        [("user_id", ASCENDING), ("config.mode", ASCENDING)],
-        background=True,
-    )
-    db.backtests.create_index("user_id", background=True)
-    db.backtests.create_index("backtest_id", unique=True, background=True)
-    db.backtest_executions.create_index("backtest_id", background=True)
-    db.strategy_portfolios.create_index(
-        [("strategy_id", ASCENDING), ("user_id", ASCENDING), ("mode", ASCENDING)],
-        background=True,
-    )
-    db.user_config.create_index("user_id", unique=True, background=True)
-    print("MongoDB indexes ensured")
+from .worker import app as procrastinate_app  # noqa: E402
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Handle application startup and shutdown events.
-    This ensures proper initialization and cleanup of resources.
     """
-    # Startup
-    global mongo_client, database
-
     print("Starting up application...")
 
-    # Initialize MongoDB connection
-    mongo_client = MongoClient(
-        os.getenv("MONGO_URL", "mongodb://mongo:27017/"),
-        maxPoolSize=50,
-        minPoolSize=5,
-        maxIdleTimeMS=45000,
-        waitQueueTimeoutMS=30000,
-        serverSelectionTimeoutMS=5000,
-    )
-    database = mongo_client[os.getenv("MONGO_DB_NAME", "bot_club_db")]
+    await init_db()
+    print("PostgreSQL tables initialized")
 
-    # Store database in app state for dependency injection
-    app.state.db = database
-
-    # Also update db_client for dependencies.py to work
-    db_client.database = database
-    db_client.client = mongo_client
-    db_client._connected = True
-
-    # Ensure MongoDB indexes exist
     try:
-        _ensure_indexes(database)
+        await websocket_manager.start()
+        print("PostgreSQL LISTEN/NOTIFY WebSocket bridge started")
     except Exception as e:
-        print(f"Warning: Could not create indexes: {e}")
+        print(f"Warning: Could not start WebSocket LISTEN bridge: {e}")
 
-    # Initialize Redis connection
     try:
-        await redis_client.connect()
-        app.state.redis = redis_client
-        print("Redis initialized successfully")
-    except Exception as e:
-        print(f"Error initializing Redis: {e}")
-        # Don't fail startup if Redis can't be initialized
-
-    # Initialize default strategies (only creates if they don't exist)
-    try:
-        await initialize_default_strategies(database)
+        async with AsyncSessionLocal() as db:
+            await initialize_default_strategies(db)
         print("Default strategies initialized successfully")
     except Exception as e:
         print(f"Error initializing default strategies: {e}")
-        # Don't fail startup if default strategies can't be initialized
 
-    yield  # Application runs
+    async with procrastinate_app.open_async():
+        print("Procrastinate app opened")
+        yield
 
-    # Shutdown
     print("Shutting down application...")
-
-    # Disconnect from Redis
     try:
-        await redis_client.disconnect()
+        await websocket_manager.stop()
     except Exception as e:
-        print(f"Error disconnecting Redis: {e}")
+        print(f"Error stopping WebSocket LISTEN bridge: {e}")
 
-    # Disconnect from MongoDB
-    if mongo_client:
-        mongo_client.close()
+    await close_db()
 
 
 # Create FastAPI app with lifespan events
@@ -184,23 +114,11 @@ async def health_check():
     """Health check endpoint for container monitoring"""
     health = {"status": "healthy"}
 
-    # Check MongoDB
     try:
-        await database.command("ping")
+        await check_db_health()
         health["database"] = "connected"
     except Exception as e:
         health["status"] = "unhealthy"
         health["database"] = f"disconnected: {str(e)}"
-
-    # Check Redis
-    try:
-        if redis_client.redis:
-            await redis_client.redis.ping()
-            health["redis"] = "connected"
-        else:
-            health["redis"] = "not initialized"
-    except Exception as e:
-        health["status"] = "unhealthy"
-        health["redis"] = f"disconnected: {str(e)}"
 
     return health

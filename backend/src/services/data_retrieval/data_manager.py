@@ -264,11 +264,17 @@ class DataManager:
             raise ValueError(
                 "Data provider not initialized. Call initialize_provider() first."
             )
-        symbols = (
-            [symbol + "/USD" for symbol in symbols if symbol in AVAILABLE_CRYPTO_ASSETS]
-            if self.provider_name == "alpaca"
-            else symbols
-        )
+        if self.provider_name == "alpaca":
+            normalized_symbols = []
+            for symbol in symbols:
+                s = symbol.upper().strip()
+                if s in AVAILABLE_CRYPTO_ASSETS:
+                    normalized_symbols.append(f"{s}/USD")
+                elif s.endswith("USD") and len(s) > 3 and s[:-3] in AVAILABLE_CRYPTO_ASSETS:
+                    normalized_symbols.append(f"{s[:-3]}/USD")
+                else:
+                    normalized_symbols.append(s)
+            symbols = normalized_symbols
 
         provider_name = self.data_provider.get_provider_name().lower()
         cache_key = (

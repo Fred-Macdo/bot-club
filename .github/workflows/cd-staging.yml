@@ -84,7 +84,7 @@ jobs:
         with:
           image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:staging
           format: table
-          exit-code: 0          # warn only; set to 1 to block on critical
+          exit-code: 1
           severity: CRITICAL,HIGH
         env:
           TRIVY_USERNAME: ${{ github.actor }}
@@ -98,43 +98,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ── Option A: SSH deploy to a VM ──────────────────────
-      # Uncomment and configure when your staging server is ready.
-      #
-      # - name: Deploy via SSH
-      #   uses: appleboy/ssh-action@v1
-      #   with:
-      #     host: ${{ secrets.STAGING_HOST }}
-      #     username: ${{ secrets.STAGING_USER }}
-      #     key: ${{ secrets.STAGING_SSH_KEY }}
-      #     script: |
-      #       cd /opt/bot-club
-      #       docker compose pull
-      #       docker compose up -d --remove-orphans
-      #       docker image prune -f
-
-      # ── Placeholder until infra is provisioned ────────────
-      - name: Deploy (placeholder)
-        run: |
-          echo "========================================="
-          echo "  Staging deploy step placeholder"
-          echo "========================================="
-          echo ""
-          echo "Images built and pushed:"
-          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:staging"
-          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-frontend:staging"
-          echo ""
-          echo "Next steps:"
-          echo "  1. Provision a staging VM or container service"
-          echo "  2. Add STAGING_HOST, STAGING_USER, STAGING_SSH_KEY secrets"
-          echo "  3. Uncomment the SSH deploy step above"
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          script: |
+            cd /opt/bot-club
+            export DOMAIN=${{ secrets.STAGING_DOMAIN }}
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --remove-orphans
+            docker image prune -f
 
   # ── Post-deploy smoke test ───────────────────────────────
   smoke-test:
     needs: deploy
     runs-on: ubuntu-latest
-    # Only run when actual deploy is wired up
-    if: false
+    if: ${{ secrets.STAGING_URL != '' }}
     steps:
       - name: Health check – backend
         run: |

@@ -117,8 +117,18 @@ class YahooFinanceProvider(BaseDataProvider):
         """Get historical data from Yahoo Finance"""
         loop = asyncio.get_event_loop()
 
+        yf_symbol = symbol.upper().strip()
+        if "/" in yf_symbol:
+            yf_symbol = yf_symbol.replace("/", "-")
+        elif (
+            yf_symbol.endswith("USD")
+            and len(yf_symbol) > 3
+            and (yf_symbol in AVAILABLE_CRYPTO_ASSETS or yf_symbol[:-3] in AVAILABLE_CRYPTO_ASSETS)
+        ):
+            yf_symbol = f"{yf_symbol[:-3]}-USD"
+
         def fetch_data():
-            ticker = yf.Ticker(symbol)
+            ticker = yf.Ticker(yf_symbol)
             interval = self.get_provider_timeframe(timeframe) or "1d"
             df = ticker.history(
                 start=start_date, end=end_date, interval=interval, auto_adjust=True
@@ -216,14 +226,19 @@ class AlpacaProvider(BaseDataProvider):
         return "alpaca"
 
     def _is_crypto_symbol(self, symbol: str) -> bool:
-        # Check standard list or if it ends with USD
-        base_symbol = symbol.replace("/USD", "").replace("-USD", "").upper()
-        return base_symbol in self.CRYPTO_SYMBOLS or symbol.endswith("/USD")
+        s = symbol.replace("/USD", "").replace("-USD", "").upper()
+        if s in self.CRYPTO_SYMBOLS or symbol.endswith("/USD"):
+            return True
+        if s.endswith("USD") and len(s) > 3 and s[:-3] in self.CRYPTO_SYMBOLS:
+            return True
+        return False
 
     def _normalize_crypto_symbols(self, symbols: List[str]) -> List[str]:
         normalized = []
         for symbol in symbols:
             base = symbol.replace("/USD", "").replace("-USD", "").upper()
+            if base.endswith("USD") and len(base) > 3 and base[:-3] in self.CRYPTO_SYMBOLS:
+                base = base[:-3]
             normalized.append(f"{base}/USD")
         return normalized
 
@@ -274,7 +289,7 @@ class AlpacaProvider(BaseDataProvider):
 
     async def get_quote(self, symbol: str) -> Dict[str, Any]:
         url = f"{self.STOCKS_BASE_URL}/snapshots"
-        params = {"symbols": symbol}
+        params = {"symbols": symbol, "feed": "iex"}
 
         async with aiohttp.ClientSession() as session:
             async with session.get(
@@ -368,6 +383,7 @@ class AlpacaProvider(BaseDataProvider):
             "start": start_date.strftime("%Y-%m-%d"),
             "end": end_date.strftime("%Y-%m-%d"),
             "limit": 10000,
+            "feed": "iex",
         }
         return await self._fetch_bars(session, url, params)
 
@@ -392,7 +408,14 @@ class AlpacaProvider(BaseDataProvider):
                 url, headers=self.headers, params=params
             ) as response:
                 if response.status != 200:
-                    logger.error(f"Error fetching data: {response.status}, url={url}")
+                    try:
+                        error_body = await response.text()
+                    except Exception:
+                        error_body = "<unreadable>"
+                    logger.error(
+                        f"Error fetching data: {response.status}, url={url}, "
+                        f"params={params}, body={error_body}"
+                    )
                     break
 
                 data = await response.json()

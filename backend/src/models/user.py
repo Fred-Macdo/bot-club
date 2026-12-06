@@ -1,8 +1,7 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional
 from datetime import datetime, timezone
-from bson import ObjectId
-# from ..utils.mongo_helpers import PyObjectId
+from uuid import UUID
 
 
 class UserAddress(BaseModel):
@@ -80,9 +79,9 @@ class UserInDB(UserBase):
     @field_validator("id", mode="before")
     @classmethod
     def validate_id(cls, v):
-        if isinstance(v, ObjectId):
+        if isinstance(v, UUID):
             return str(v)
-        return v
+        return str(v) if v is not None else None
 
     class Config:
         validate_by_name = True
@@ -97,9 +96,9 @@ class User(UserBase):
     @field_validator("id", mode="before")
     @classmethod
     def validate_id(cls, v):
-        if isinstance(v, ObjectId):
+        if isinstance(v, UUID):
             return str(v)
-        return v
+        return str(v)
 
     class Config:
         validate_by_name = True
@@ -129,9 +128,9 @@ class UserProfile(BaseModel):
     @field_validator("id", mode="before")
     @classmethod
     def validate_id(cls, v):
-        if isinstance(v, ObjectId):
+        if isinstance(v, UUID):
             return str(v)
-        return v
+        return str(v) if v is not None else v
 
     class Config:
         validate_by_name = True

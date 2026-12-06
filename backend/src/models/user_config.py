@@ -1,7 +1,7 @@
 from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
-from bson import ObjectId
+from uuid import UUID
 import os
 from cryptography.fernet import Fernet
 import logging
@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 
 class PyObjectId(str):
-    """Custom type for handling MongoDB ObjectId"""
+    """Custom type for handling UUID / string IDs"""
 
     @classmethod
     def __get_validators__(cls):
@@ -18,11 +18,11 @@ class PyObjectId(str):
 
     @classmethod
     def validate(cls, v, info=None):
-        if isinstance(v, ObjectId):
+        if isinstance(v, UUID):
             return str(v)
         if isinstance(v, str):
             return v
-        raise ValueError("Invalid ObjectId")
+        raise ValueError("Invalid ID")
 
 
 class UserConfigBase(BaseModel):
@@ -57,16 +57,28 @@ class UserConfigInDB(UserConfigBase):
 
     model_config = {
         "populate_by_name": True,
+        "from_attributes": True,
         "arbitrary_types_allowed": True,
-        "json_encoders": {ObjectId: str},
     }
 
     @classmethod
-    def from_mongo(cls, doc: dict) -> "UserConfigInDB":
-        """Create UserConfigInDB from MongoDB document"""
-        if doc is None:
+    def from_orm_obj(cls, obj) -> "UserConfigInDB":
+        if obj is None:
             return None
-        return cls(**doc)
+        return cls(
+            id=str(obj.id),
+            user_id=str(obj.user_id),
+            alpaca_paper_api_key=obj.alpaca_paper_api_key,
+            alpaca_paper_secret_key=obj.alpaca_paper_secret_key,
+            alpaca_paper_endpoint=obj.alpaca_paper_endpoint,
+            alpaca_live_api_key=obj.alpaca_live_api_key,
+            alpaca_live_secret_key=obj.alpaca_live_secret_key,
+            alpaca_live_endpoint=obj.alpaca_live_endpoint,
+            polygon_api_key_name=obj.polygon_api_key_name,
+            polygon_secret_key=obj.polygon_api_key,
+            created_at=obj.created_at,
+            updated_at=obj.updated_at,
+        )
 
     def get_credentials(self, trading_mode: str = "paper") -> dict:
         """

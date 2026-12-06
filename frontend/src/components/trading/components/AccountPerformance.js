@@ -20,37 +20,47 @@ const AccountPerformance = ({ mode = 'paper' }) => {
   } = useTradingMode(mode);
 
   const pnlDataPoints = useMemo(() => {
-    if (portfolioHistory && portfolioHistory.length > 0) {
-      return portfolioHistory.map(p => ({
-        timestamp: p.timestamp ? new Date(p.timestamp) : new Date(),
-        value: p.total_value || ((p.unrealized_pnl || 0) + (p.realized_pnl || 0))
-      }));
+    if (!portfolioHistory || portfolioHistory.length === 0) return [];
+    const byTs = new Map();
+    for (const p of portfolioHistory) {
+      const ts = p?.timestamp ? new Date(p.timestamp).getTime() : NaN;
+      const val = Number(p?.total_value ?? ((p?.unrealized_pnl || 0) + (p?.realized_pnl || 0)));
+      if (Number.isFinite(ts) && Number.isFinite(val)) {
+        byTs.set(ts, { ts, timestamp: new Date(ts), value: val });
+      }
     }
-    return [];
+    return Array.from(byTs.values()).sort((a, b) => a.ts - b.ts);
   }, [portfolioHistory]);
 
-  const currentPnL = pnlDataPoints.length > 0 ? pnlDataPoints[pnlDataPoints.length - 1].value : 0;
+  const initialEquity = pnlDataPoints.length > 0
+    ? (metrics?.initialCapital > 0 ? metrics.initialCapital : pnlDataPoints[0].value)
+    : 0;
+  const currentEquity = pnlDataPoints.length > 0 ? pnlDataPoints[pnlDataPoints.length - 1].value : 0;
+  const isPositive = currentEquity >= initialEquity;
 
   const pnlPlotData = [{
     x: pnlDataPoints.map(d => d.timestamp),
     y: pnlDataPoints.map(d => d.value),
     type: 'scatter',
     mode: 'lines',
-    name: 'P&L',
+    name: 'Strategy Equity',
     line: {
-      color: currentPnL >= 0 ? theme.palette.success.main : theme.palette.error.main,
+      color: isPositive ? theme.palette.success.main : theme.palette.error.main,
       width: 2
-    }
+    },
+    hovertemplate: '%{y:$,.2f}<extra></extra>'
   }];
 
   const pnlPlotLayout = {
     title: 'Strategy Equity',
-    xaxis: { title: 'Time' },
-    yaxis: { title: 'P&L ($)', tickformat: '$,.0f' },
+    xaxis: { title: 'Time', type: 'date' },
+    yaxis: { title: 'Equity ($)', tickformat: '$,.0f', automargin: true },
     plot_bgcolor: theme.palette.background.paper,
     paper_bgcolor: theme.palette.background.paper,
     font: { color: theme.palette.text.primary },
-    margin: { l: 60, r: 30, b: 50, t: 50 }
+    hovermode: 'x unified',
+    uirevision: 'true',
+    margin: { l: 70, r: 30, b: 50, t: 50 }
   };
 
   return (
@@ -103,7 +113,7 @@ const AccountPerformance = ({ mode = 'paper' }) => {
                 <Typography variant="h5" sx={{ fontWeight: 'bold' }}>
                   ${metrics.accountValue?.toFixed(2) || '0.00'}
                 </Typography>
-                <Typography variant="caption" color="text.secondary">Account Value</Typography>
+                <Typography variant="caption" color="text.secondary">Strategy Value</Typography>
               </Box>
             </Grid>
           </Grid>

@@ -17,7 +17,8 @@ import {
   TextField,
   FormControlLabel,
   Switch,
-  Tooltip
+  Tooltip,
+  Snackbar
 } from '@mui/material';
 import {
   ExpandMore as ExpandMoreIcon,
@@ -102,21 +103,23 @@ const StrategySelector = ({ mode = 'paper' }) => {
     setDataProvider,
     setDeploymentState,
     socketStatus,
-    socketError
+    socketError,
+    wasRestored,
+    clearRestoredNotice,
   } = useTradingMode(mode);
   
   // Local state for UI
   const [selectedStrategy, setSelectedStrategy] = useState(deployedStrategy);
   const [isLoading, setIsLoading] = useState(false);
-  const [initialCapital, setInitialCapital] = useState(100000);
+  const [initialCapital, setInitialCapital] = useState('');
   const [extendedHours, setExtendedHours] = useState(false);
   
   // Sync selectedStrategy with deployedStrategy from context
   useEffect(() => {
-    if (deployedStrategy && !selectedStrategy) {
+    if (deployedStrategy && (isDeployed || !selectedStrategy)) {
       setSelectedStrategy(deployedStrategy);
     }
-  }, [deployedStrategy, selectedStrategy]);
+  }, [deployedStrategy, isDeployed, selectedStrategy]);
   
   // Combine and format all strategies
   const allStrategies = useMemo(() => {
@@ -159,7 +162,7 @@ const StrategySelector = ({ mode = 'paper' }) => {
     setIsLoading(true);
     
     try {
-      const result = await deployStrategy(selectedStrategy.id, mode, dataProvider, initialCapital, extendedHours);
+      const result = await deployStrategy(selectedStrategy.id, mode, dataProvider, initialCapital === '' ? null : Number(initialCapital), extendedHours);
       if (!result.success) {
         console.error("Deployment failed:", result.error);
         alert(`Deployment failed: ${result.error}`);
@@ -180,20 +183,17 @@ const StrategySelector = ({ mode = 'paper' }) => {
   };
 
   const handleStopStrategy = async () => {
-    if (!selectedStrategy) {
+    const targetStrategy = deployedStrategy || selectedStrategy;
+    if (!targetStrategy) {
       alert('No strategy is currently selected to be stopped.');
-      return;
-    }
-
-    if (!activeTaskId) {
-      alert('No active task ID found for the running strategy.');
       return;
     }
 
     setIsLoading(true);
 
     try {
-      const result = await stopStrategy(selectedStrategy.id, activeTaskId);
+      // activeTaskId may be null for scheduled stock strategies (market not yet open).
+      const result = await stopStrategy(targetStrategy.id, activeTaskId || null, mode);
 
       if (result.success) {
         stopStrategyContext();
@@ -217,6 +217,19 @@ const StrategySelector = ({ mode = 'paper' }) => {
 
   return (
     <>
+      {/* "Session Restored" Snackbar — shown once when backend finds a running strategy
+          the frontend had no record of (page refresh, reopen browser, overnight run). */}
+      <Snackbar
+        open={wasRestored}
+        autoHideDuration={6000}
+        onClose={clearRestoredNotice}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      >
+        <Alert onClose={clearRestoredNotice} severity="info" sx={{ width: '100%' }}>
+          <strong>Session restored:</strong> "{deployedStrategy?.name}" was already running in the background.
+        </Alert>
+      </Snackbar>
+
       {/* Show alert if strategy was pre-selected */}
       {selectedStrategy && searchParams.get('strategyData') && (
         <Alert severity="success" sx={{ mb: 3 }}>
@@ -286,12 +299,14 @@ const StrategySelector = ({ mode = 'paper' }) => {
                 label="Initial Capital"
                 type="number"
                 value={initialCapital}
-                onChange={(e) => setInitialCapital(Number(e.target.value))}
+                onChange={(e) => setInitialCapital(e.target.value)}
+                placeholder="Full account"
                 disabled={isDeployed}
                 InputProps={{
                   startAdornment: <Typography sx={{ mr: 0.5, color: 'text.secondary' }}>$</Typography>,
                 }}
                 inputProps={{ min: 0, step: 1000 }}
+                helperText={initialCapital === '' ? 'Leave blank to use full account balance' : ''}
               />
             </Box>
             {isStockStrategy && (

@@ -1,8 +1,8 @@
 import logging
 import polars as pl
+import uuid
 from typing import Dict, Any, Optional
 from decimal import Decimal
-from bson import ObjectId
 
 from ..services.data_retrieval.data_manager import DataManager
 
@@ -40,8 +40,8 @@ class StrategyExecutor:
 
         # Initialize StrategyPortfolio
         self.portfolio = StrategyPortfolio(
-            strategy_id=ObjectId(strategy.get("_id", str(ObjectId()))),
-            user_id=ObjectId(strategy.get("user_id", str(ObjectId()))),
+            strategy_id=str(strategy.get("_id") or strategy.get("id") or uuid.uuid4()),
+            user_id=str(strategy.get("user_id") or uuid.uuid4()),
             strategy_name=strategy.get("name", "Backtest Strategy"),
             initial_capital=initial_capital,
             performance={
@@ -78,8 +78,16 @@ class StrategyExecutor:
         risk_mgmt = config.get("risk_management", {})
         strategy_name = self.strategy.get("name", "Unknown Strategy")
 
-        dca_config = config.get(
-            "dollar_cost_averaging", config.get("dollar_cost_average", {})
+        # Parse stop loss / take profit percentages once (support both 0.05 and 5 formats)
+        _sl_raw = risk_mgmt.get("stop_loss")
+        _tp_raw = risk_mgmt.get("take_profit")
+        _sl_pct = (Decimal(str(_sl_raw)) / 100 if _sl_raw is not None and float(_sl_raw) > 1 else Decimal(str(_sl_raw)) if _sl_raw is not None else None)
+        _tp_pct = (Decimal(str(_tp_raw)) / 100 if _tp_raw is not None and float(_tp_raw) > 1 else Decimal(str(_tp_raw)) if _tp_raw is not None else None)
+
+        dca_config = (
+            config.get("dollar_cost_averaging")
+            or config.get("dollar_cost_average")
+            or {}
         )
         dca_enabled = dca_config.get("enabled", False)
         max_positions = dca_config.get("max_positions", 1)
@@ -123,46 +131,76 @@ class StrategyExecutor:
                 current_lots = self.portfolio.lots.get(symbol, [])
 
                 # --- CHECK EXITS ---
-                lots_to_close = []
+                lots_to_close = []  # tuples of (lot, exit_reason, exit_price)
+                sl_tp_lot_ids = set()
 
                 if current_lots:
-                    # check_exit_conditions returns (bool, conditions_met, row) or (False, None, None)
-                    should_exit, exit_details, _ = (
-                        self.condition_checker.check_exit_conditions(
-                            conditions=exit_conditions, row=row_dict
+                    bar_low = Decimal(str(row_dict.get("low", current_price)))
+                    bar_high = Decimal(str(row_dict.get("high", current_price)))
+
+                    # --- PER-LOT STOP LOSS / TAKE PROFIT CHECK ---
+                    for lot in current_lots:
+                        if lot.stop_loss_price is not None and bar_low <= lot.stop_loss_price:
+                            lots_to_close.append((lot, "Stop Loss", lot.stop_loss_price))
+                            sl_tp_lot_ids.add(lot.lot_id)
+                            self.trade_logger.log_exit_signal(
+                                symbol=symbol,
+                                timestamp=current_datetime,
+                                price=float(lot.stop_loss_price),
+                                reason="Stop Loss",
+                                strategy_name=strategy_name,
+                            )
+                        elif lot.take_profit_price is not None and bar_high >= lot.take_profit_price:
+                            lots_to_close.append((lot, "Take Profit", lot.take_profit_price))
+                            sl_tp_lot_ids.add(lot.lot_id)
+                            self.trade_logger.log_exit_signal(
+                                symbol=symbol,
+                                timestamp=current_datetime,
+                                price=float(lot.take_profit_price),
+                                reason="Take Profit",
+                                strategy_name=strategy_name,
+                            )
+
+                    # --- STRATEGY EXIT CONDITIONS (lots not already closed by SL/TP) ---
+                    remaining_lots = [lot for lot in current_lots if lot.lot_id not in sl_tp_lot_ids]
+                    if remaining_lots:
+                        # check_exit_conditions returns (bool, conditions_met, row) or (False, None, None)
+                        should_exit, exit_details, _ = (
+                            self.condition_checker.check_exit_conditions(
+                                conditions=exit_conditions, row=row_dict
+                            )
                         )
-                    )
 
-                    if should_exit:
-                        # Build a reason string from the exit conditions that fired
-                        exit_reason = "Strategy Exit"
-                        if exit_details:
-                            fired = [
-                                exit_conditions[i].get("indicator", "unknown")
-                                for i, met in enumerate(exit_details)
-                                if met
-                            ]
-                            if fired:
-                                exit_reason = f"Exit: {', '.join(fired)}"
+                        if should_exit:
+                            # Build a reason string from the exit conditions that fired
+                            exit_reason = "Strategy Exit"
+                            if exit_details:
+                                fired = [
+                                    exit_conditions[i].get("indicator", "unknown")
+                                    for i, met in enumerate(exit_details)
+                                    if met
+                                ]
+                                if fired:
+                                    exit_reason = f"Exit: {', '.join(fired)}"
 
-                        self.trade_logger.log_exit_signal(
-                            symbol=symbol,
-                            timestamp=current_datetime,
-                            price=current_price,
-                            reason=exit_reason,
-                            strategy_name=strategy_name,
-                        )
+                            self.trade_logger.log_exit_signal(
+                                symbol=symbol,
+                                timestamp=current_datetime,
+                                price=current_price,
+                                reason=exit_reason,
+                                strategy_name=strategy_name,
+                            )
 
-                        # Mark ALL lots for this symbol to close
-                        for lot in current_lots:
-                            lots_to_close.append((lot, exit_reason))
+                            # Mark remaining lots for this symbol to close
+                            for lot in remaining_lots:
+                                lots_to_close.append((lot, exit_reason, current_price_dec))
 
                 # Perform Sells
-                for lot, exit_reason in lots_to_close:
+                for lot, exit_reason, exit_price in lots_to_close:
                     realized_trades = self.portfolio.process_sell(
                         symbol=symbol,
                         quantity=lot.quantity,
-                        exit_price=current_price_dec,
+                        exit_price=exit_price,
                         exit_time=current_datetime,
                         reason=exit_reason,
                     )
@@ -232,13 +270,21 @@ class StrategyExecutor:
                                 strategy_id=str(self.portfolio.strategy_id),
                                 user_id=str(self.portfolio.user_id),
                                 entry_reason="Entry Signal",
+                                stop_loss_price=(
+                                    current_price_dec * (Decimal("1") - _sl_pct)
+                                    if _sl_pct is not None else None
+                                ),
+                                take_profit_price=(
+                                    current_price_dec * (Decimal("1") + _tp_pct)
+                                    if _tp_pct is not None else None
+                                ),
                             )
 
                             self.portfolio.add_buy(new_lot)
                             self.portfolio.current_cash -= new_lot.cost_basis
 
                 # --- UPDATE EQUITY CURVE ---
-                self.portfolio.update_equity_curve(current_prices)
+                self.portfolio.update_equity_curve(current_prices, bar_time=current_datetime)
 
         # --- END OF SIMULATION: CLOSE ALL ---
         logger.info("End of simulation. Closing remaining positions...")

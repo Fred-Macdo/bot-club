@@ -8,12 +8,10 @@ services:
   backend:
     volumes: []  # No source code bind mount in production
     environment:
-      - MONGO_URL=mongodb://${MONGO_USERNAME:-botclub}:${MONGO_PASSWORD}@mongo:27017/bot_club_db?authSource=admin
-      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
-      - LOCAL_DB=true
-      - MONGO_DB_NAME=bot_club_db
+      - DATABASE_URL=${DATABASE_URL}
       - NODE_ENV=production
       - SERVICE_NAME=backend
+      - CORS_ORIGINS=https://${DOMAIN}
     deploy:
       resources:
         limits:
@@ -26,53 +24,26 @@ services:
       retries: 3
       start_period: 30s
 
-  celery_worker:
+  worker:
     volumes: []
     stop_grace_period: 120s
     environment:
-      - MONGO_URL=mongodb://${MONGO_USERNAME:-botclub}:${MONGO_PASSWORD}@mongo:27017/bot_club_db?authSource=admin
-      - MONGO_DB=bot_club_db
-      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
-      - LOCAL_DB=true
+      - DATABASE_URL=${DATABASE_URL}
       - NODE_ENV=production
-      - SERVICE_NAME=celery_worker
+      - SERVICE_NAME=worker
     deploy:
       resources:
         limits:
           memory: 1G
           cpus: '1.0'
 
-  celery_beat:
-    volumes: []
-    environment:
-      - MONGO_URL=mongodb://${MONGO_USERNAME:-botclub}:${MONGO_PASSWORD}@mongo:27017/bot_club_db?authSource=admin
-      - MONGO_DB=bot_club_db
-      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
-      - LOCAL_DB=true
-      - NODE_ENV=production
-      - SERVICE_NAME=celery_beat
+  postgres:
+    ports: []  # Not exposed externally in prod
     deploy:
       resources:
         limits:
-          memory: 512M
-          cpus: '0.5'
-
-  flower:
-    volumes: []
-    command: celery -A src.celery_app flower --port=5555 --basic-auth=${FLOWER_USER}:${FLOWER_PASSWORD}
-    ports: []  # Not exposed externally in prod — access via nginx
-    environment:
-      - MONGO_URL=mongodb://${MONGO_USERNAME:-botclub}:${MONGO_PASSWORD}@mongo:27017/bot_club_db?authSource=admin
-      - MONGO_DB=bot_club_db
-      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
-      - LOCAL_DB=true
-      - NODE_ENV=production
-      - SERVICE_NAME=flower
-    deploy:
-      resources:
-        limits:
-          memory: 256M
-          cpus: '0.5'
+          memory: 1G
+          cpus: '1.0'
 
   frontend:
     build:
@@ -95,8 +66,15 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./nginx/certs:/etc/nginx/certs:ro
+      - ./nginx/nginx.prod.conf.template:/etc/nginx/nginx.conf.template:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+      - ./certbot/www:/var/www/certbot:ro
+    # Render the template with the DOMAIN variable before starting nginx
+    command: >
+      /bin/sh -c "envsubst '$$DOMAIN' < /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
+      && nginx -g 'daemon off;'"
+    environment:
+      - DOMAIN=${DOMAIN}
     depends_on:
       backend:
         condition: service_healthy
@@ -114,34 +92,12 @@ services:
       timeout: 5s
       retries: 3
 
-  mongo:
-    environment:
-      - MONGO_INITDB_ROOT_USERNAME=${MONGO_USERNAME:-botclub}
-      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_PASSWORD}
-      - MONGO_INITDB_DATABASE=bot_club_db
-    ports: []  # Not exposed externally in prod
-    deploy:
-      resources:
-        limits:
-          memory: 1G
-          cpus: '1.0'
-    healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 20s
-
-  redis:
-    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
-    ports: []  # Not exposed externally in prod
-    deploy:
-      resources:
-        limits:
-          memory: 512M
-          cpus: '0.5'
-    healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
+  # Certbot: obtains and auto-renews Let's Encrypt TLS certificates
+  certbot:
+    image: certbot/certbot:latest
+    volumes:
+      - ./certbot/conf:/etc/letsencrypt
+      - ./certbot/www:/var/www/certbot
+    # Renew every 12 hours; certbot skips certs that don't need renewal yet
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $${!}; done;'"
+    restart: unless-stopped

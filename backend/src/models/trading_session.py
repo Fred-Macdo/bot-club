@@ -29,8 +29,8 @@ class TradingSessionConfig(BaseModel):
 
     mode: str = Field(..., description="'paper' or 'live'")
     data_provider: str = Field(default="alpaca", description="Data provider name")
-    initial_capital: float = Field(
-        default=100000.0, description="User-defined initial capital"
+    initial_capital: Optional[float] = Field(
+        default=None, description="User-defined initial capital; None = full account balance"
     )
     timeframe: str = Field(default="15M", description="Trading timeframe")
     symbols: list[str] = Field(default_factory=list, description="Symbols being traded")

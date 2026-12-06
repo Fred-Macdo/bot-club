@@ -4,6 +4,19 @@ from typing import Dict, Any, List, Union, Tuple, Optional
 logger = logging.getLogger(__name__)
 
 
+# Aliases for indicator column names (e.g. old talib names → current names)
+_COLUMN_ALIASES: Dict[str, str] = {
+    "upperband": "bb_upper",
+    "middleband": "bb_middle",
+    "lowerband": "bb_lower",
+}
+
+
+def _normalize_col(name: str) -> str:
+    """Resolve legacy column name aliases to their canonical form."""
+    return _COLUMN_ALIASES.get(name, name)
+
+
 class ConditionChecker:
     """Handles entry and exit condition checking"""
 
@@ -52,7 +65,7 @@ class ConditionChecker:
         comparison = condition_config.get(
             "comparison", condition_config.get("operator", "")
         )
-        indicator_key = condition_config.get("indicator", "").lower()
+        indicator_key = _normalize_col(condition_config.get("indicator", "").lower())
         value = condition_config.get("value")
 
         if not indicator_key or not comparison or value is None:
@@ -89,7 +102,7 @@ class ConditionChecker:
         If value is a numeric constant, return (number, number) — constants don't change bar to bar.
         """
         if isinstance(value, str):
-            value_lower = value.lower()
+            value_lower = _normalize_col(value.lower())
             # Check if it's a column name
             if value_lower in row:
                 current = row.get(value_lower)

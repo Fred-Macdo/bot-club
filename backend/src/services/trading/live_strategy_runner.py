@@ -21,7 +21,7 @@ from decimal import Decimal
 from typing import Dict, Any, List, Optional, Callable
 
 import polars as pl
-from pymongo.database import Database
+from sqlalchemy.orm import Session
 
 from .alpaca_client import AlpacaTradingClient
 from ...services.data_retrieval.data_providers import (
@@ -61,9 +61,9 @@ class LiveStrategyRunner:
         strategy_config: Dict[str, Any],
         strategy_id: str,
         user_id: str,
-        db: Database,
+        db: Session,
         stream_publisher: Callable,
-        initial_capital: float = 100000.0,
+        initial_capital: Optional[float] = None,  # None = use full account balance
         session_id: Optional[str] = None,
         is_crypto: bool = False,
         extended_hours: bool = False,
@@ -81,6 +81,7 @@ class LiveStrategyRunner:
         self.mode = mode
         self._should_stop = False
         self._exited_market_hours = False
+        self._logged_columns_symbols: set[str] = set()
 
         # Parse strategy configuration
         config = strategy_config.get("config", strategy_config)
@@ -95,8 +96,10 @@ class LiveStrategyRunner:
         )
 
         # DCA settings
-        dca_config = config.get(
-            "dollar_cost_averaging", config.get("dollar_cost_average", {})
+        dca_config = (
+            config.get("dollar_cost_averaging")
+            or config.get("dollar_cost_average")
+            or {}
         )
         self.dca_enabled = dca_config.get("enabled", False)
         self.max_dca_positions = dca_config.get(
@@ -132,25 +135,28 @@ class LiveStrategyRunner:
 
     # ==================== PORTFOLIO LOAD / CREATE ====================
 
-    def _load_or_create_portfolio(self, initial_capital: float) -> StrategyPortfolio:
+    def _load_or_create_portfolio(self, initial_capital: Optional[float]) -> StrategyPortfolio:
         """
-        Load an existing StrategyPortfolio from MongoDB if one exists for this
-        strategy+user, otherwise create a new one.  This is the key to resumption.
+        Load an existing StrategyPortfolio from PostgreSQL if one exists for this
+        strategy+user+mode, otherwise create a new one.
         """
         try:
-            doc = self.db.strategy_portfolios.find_one(
-                {
-                    "strategy_id": self.strategy_id,
-                    "user_id": self.user_id,
-                    "mode": self.mode,
-                }
-            )
-            if doc:
+            import uuid
+            from sqlalchemy import select
+            from ...database.orm_models import StrategyPortfolioORM
+
+            row = self.db.execute(
+                select(StrategyPortfolioORM).where(
+                    StrategyPortfolioORM.strategy_id == uuid.UUID(str(self.strategy_id)),
+                    StrategyPortfolioORM.user_id == uuid.UUID(str(self.user_id)),
+                    StrategyPortfolioORM.mode == self.mode,
+                )
+            ).scalar_one_or_none()
+            if row and row.portfolio_data:
                 logger.info(
                     f"Resuming portfolio from DB for strategy {self.strategy_id}"
                 )
-                portfolio = self._deserialize_portfolio(doc, initial_capital)
-                # Assign early so _reconcile_positions can call _reconcile_phantom_position
+                portfolio = self._deserialize_portfolio(row.portfolio_data, initial_capital)
                 self.portfolio = portfolio
                 self._reconcile_positions(portfolio)
                 return portfolio
@@ -159,7 +165,8 @@ class LiveStrategyRunner:
 
         # No saved state — create fresh portfolio
         account_cash = self._safe_get_cash()
-        effective_capital = max(initial_capital, account_cash)
+        # None means "use full account balance"
+        effective_capital = account_cash if initial_capital is None else max(initial_capital, account_cash)
         logger.info(
             f"Creating new portfolio: user_initial={initial_capital}, "
             f"account_cash={account_cash}, effective={effective_capital}"
@@ -189,7 +196,10 @@ class LiveStrategyRunner:
                 return s.replace("/USD", "") if s else s
 
             alpaca_symbols = {normalize_sym(p.get("symbol")) for p in alpaca_positions}
-            portfolio_symbols = {s for s, lots in portfolio.lots.items() if lots}
+            portfolio_sym_map = {
+                normalize_sym(s): s for s, lots in portfolio.lots.items() if lots
+            }
+            portfolio_symbols = set(portfolio_sym_map.keys())
 
             portfolio_lot_count = sum(len(lots) for lots in portfolio.lots.values())
             alpaca_position_count = len(alpaca_positions)
@@ -200,12 +210,13 @@ class LiveStrategyRunner:
             ):
                 logger.warning(
                     f"POSITION MISMATCH on resume — "
-                    f"MongoDB lots: {portfolio_lot_count} across {sorted(portfolio_symbols)}, "
+                    f"DB lots: {portfolio_lot_count} across {sorted(portfolio_symbols)}, "
                     f"Alpaca positions: {alpaca_position_count} across {sorted(alpaca_symbols)}"
                 )
                 # Auto-reconcile phantom positions (portfolio has lots but broker does not)
-                phantom_symbols = portfolio_symbols - alpaca_symbols
-                for sym in phantom_symbols:
+                phantom_norm_symbols = portfolio_symbols - alpaca_symbols
+                for norm_sym in phantom_norm_symbols:
+                    sym = portfolio_sym_map[norm_sym]
                     lots = portfolio.lots.get(sym, [])
                     avg_entry = (
                         float(sum(lot.entry_price for lot in lots) / len(lots))
@@ -234,7 +245,7 @@ class LiveStrategyRunner:
             logger.error(f"Position reconciliation failed (non-fatal): {e}")
 
     def _deserialize_portfolio(
-        self, doc: Dict[str, Any], initial_capital: float
+        self, doc: Dict[str, Any], initial_capital: Optional[float]
     ) -> StrategyPortfolio:
         """
         Reconstruct a StrategyPortfolio from a MongoDB document.
@@ -264,8 +275,12 @@ class LiveStrategyRunner:
             PerformanceMetrics(**perf_data) if perf_data else PerformanceMetrics()
         )
 
-        stored_capital = float(doc.get("initial_capital", initial_capital))
-        effective_capital = max(stored_capital, initial_capital)
+        stored_capital = float(doc.get("initial_capital") or 0) or self._safe_get_cash()
+        if initial_capital is None:
+            # Use whatever was stored; fall back to live account cash
+            effective_capital = stored_capital
+        else:
+            effective_capital = max(stored_capital, initial_capital)
 
         portfolio = StrategyPortfolio(
             portfolio_id=doc.get("portfolio_id", str(doc.get("_id", ""))),
@@ -297,6 +312,10 @@ class LiveStrategyRunner:
         self._log("Starting live strategy runner", "INFO")
 
         while not self._should_stop:
+            if self._is_stop_requested():
+                self._should_stop = True
+                break
+
             # Stock strategies exit when market closes; Beat restarts at next open
             if not self.is_crypto and not self._is_within_trading_hours():
                 self._log("Market closed — exiting until next scheduled open", "INFO")
@@ -309,12 +328,26 @@ class LiveStrategyRunner:
                 logger.error(f"Error in trading iteration: {e}", exc_info=True)
                 self._log(f"Error in iteration: {e}", "ERROR")
 
+            if self._should_stop or self._is_stop_requested():
+                self._should_stop = True
+                break
+
             sleep_seconds = self._get_sleep_seconds()
             logger.info(f"Sleeping {sleep_seconds}s until next iteration")
             # Sleep in small increments so we can respond to stop signals
-            for _ in range(int(sleep_seconds)):
-                if self._should_stop:
+            # and detect market close for stock strategies
+            for elapsed in range(int(sleep_seconds)):
+                if self._should_stop or self._is_stop_requested():
+                    self._should_stop = True
                     break
+                # Stock strategies: exit sleep when market closes
+                # Check every 60s to avoid constant syscalls
+                if not self.is_crypto and elapsed % 60 == 0 and elapsed > 0:
+                    if not self._is_within_trading_hours():
+                        self._log("Market closed during sleep — exiting until next scheduled open", "INFO")
+                        self._exited_market_hours = True
+                        self._should_stop = True
+                        break
                 time.sleep(1)
 
         self._log("Strategy runner stopped", "INFO")
@@ -348,6 +381,9 @@ class LiveStrategyRunner:
         asset_type = "crypto" if self.is_crypto else "stock"
 
         for symbol in self.symbols:
+            if self._should_stop or self._is_stop_requested():
+                self._should_stop = True
+                return
             try:
                 self._process_symbol(symbol, asset_type, latest_prices)
             except Exception as e:
@@ -402,26 +438,28 @@ class LiveStrategyRunner:
             self._log(f"No indicators for {symbol}")
             return
 
-        # Debug: log computed indicator columns
-        _base = {
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "symbol",
-            "datetime",
-            "trade_count",
-            "vwap",
-        }
-        _computed = [
-            c
-            for c in df_with_indicators.columns
-            if c.lower() not in _base and not c.endswith("_prev")
-        ]
-        self._log(f"Indicator params: {self.indicator_params}")
-        self._log(f"Indicator columns for {symbol}: {_computed}")
-        self._log(f"All DataFrame columns: {df_with_indicators.columns}")
+        # Debug: log computed indicator columns once per symbol (first iteration only)
+        if symbol not in self._logged_columns_symbols:
+            _base = {
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "symbol",
+                "datetime",
+                "trade_count",
+                "vwap",
+            }
+            _computed = [
+                c
+                for c in df_with_indicators.columns
+                if c.lower() not in _base and not c.endswith("_prev")
+            ]
+            self._log(f"Indicator params: {self.indicator_params}")
+            self._log(f"Indicator columns for {symbol}: {_computed}")
+            self._log(f"All DataFrame columns: {df_with_indicators.columns}")
+            self._logged_columns_symbols.add(symbol)
 
         # 3. Log indicator data
         self._publish_indicator_data(symbol, df_with_indicators)
@@ -538,8 +576,8 @@ class LiveStrategyRunner:
             )
             return
 
-        # Normalize symbol for Alpaca API
-        order_symbol = f"{symbol}/USD" if asset_type == "crypto" else symbol
+        # Normalize symbol for Alpaca API (e.g. BTCUSD -> BTC/USD)
+        order_symbol = self._format_order_symbol(symbol, asset_type)
 
         try:
             order = self.alpaca.submit_order(
@@ -602,8 +640,8 @@ class LiveStrategyRunner:
         is configured.  Otherwise falls back to percentage-based.
         Take profit is always percentage-based.
         """
-        stop_loss_pct = self.risk_management.get("stop_loss", 0)
-        take_profit_pct = self.risk_management.get("take_profit", 0)
+        stop_loss_pct = self._normalize_pct(self.risk_management.get("stop_loss", 0))
+        take_profit_pct = self._normalize_pct(self.risk_management.get("take_profit", 0))
         atr_multiplier = self.risk_management.get("atr_multiplier", 0)
 
         sl_price = None
@@ -642,7 +680,7 @@ class LiveStrategyRunner:
         if total_qty <= 0:
             return
 
-        order_symbol = f"{symbol}/USD" if asset_type == "crypto" else symbol
+        order_symbol = self._format_order_symbol(symbol, asset_type)
 
         try:
             # Prefer close_position — it asks Alpaca to liquidate whatever
@@ -712,7 +750,7 @@ class LiveStrategyRunner:
         if lot_qty <= 0:
             return
 
-        order_symbol = f"{symbol}/USD" if asset_type == "crypto" else symbol
+        order_symbol = self._format_order_symbol(symbol, asset_type)
 
         try:
             order = self.alpaca.submit_order(
@@ -754,7 +792,7 @@ class LiveStrategyRunner:
         except Exception as e:
             # Check if the broker has no position — if so, reconcile
             try:
-                lot_order_symbol = f"{symbol}/USD" if asset_type == "crypto" else symbol
+                lot_order_symbol = self._format_order_symbol(symbol, asset_type)
                 broker_pos = self.alpaca.get_position(lot_order_symbol)
             except Exception:
                 broker_pos = "unknown"  # can't determine — don't reconcile
@@ -882,10 +920,14 @@ class LiveStrategyRunner:
             if "symbol" not in df.columns:
                 df = df.with_columns(pl.lit(symbol).alias("symbol"))
 
-            # Filter to just this symbol
+            # Filter to just this symbol (AlpacaProvider strips /USD to base e.g. BTC)
             if "symbol" in df.columns:
-                df = df.filter(pl.col("symbol") == symbol)
-                # self._log(f"Filtered DataFrame for {symbol}: {df}")
+                base_sym = symbol.upper().replace("/USD", "").replace("-USD", "")
+                if base_sym.endswith("USD") and len(base_sym) > 3 and base_sym[:-3] in AVAILABLE_CRYPTO_ASSETS:
+                    base_sym = base_sym[:-3]
+                df = df.filter(
+                    pl.col("symbol").str.to_uppercase().is_in([symbol.upper(), base_sym])
+                ).with_columns(pl.lit(symbol).alias("symbol"))
             return df.sort("datetime") if "datetime" in df.columns else df
 
         except Exception as e:
@@ -923,8 +965,8 @@ class LiveStrategyRunner:
             "position_sizing_method",
             self.risk_management.get("method", "risk_based"),
         )
-        risk_per_trade = self.risk_management.get("risk_per_trade", 0.02)
-        stop_loss_pct = self.risk_management.get("stop_loss", 0.05)
+        risk_per_trade = self._normalize_pct(self.risk_management.get("risk_per_trade", 0.02))
+        stop_loss_pct = self._normalize_pct(self.risk_management.get("stop_loss", 0.05))
         atr_multiplier = self.risk_management.get("atr_multiplier", 2.0)
         amount_to_risk = cash * risk_per_trade
 
@@ -960,6 +1002,15 @@ class LiveStrategyRunner:
         # Unknown method — default to percentage
         qty = (cash * risk_per_trade) / price
         return self._clamp_to_max_position(qty, price)
+
+    @staticmethod
+    def _normalize_pct(value) -> float:
+        """Normalize a percentage value to a decimal fraction.
+        Accepts both formats: 5 (meaning 5%) → 0.05, or 0.05 → 0.05."""
+        if value is None:
+            return 0.0
+        v = float(value)
+        return v / 100.0 if v > 1 else v
 
     def _clamp_to_max_position(self, qty: float, price: float) -> float:
         """Enforce max_position_size cap (in dollars)."""
@@ -1066,7 +1117,7 @@ class LiveStrategyRunner:
         """Publish account value for frontend equity chart + metrics."""
         payload = json.dumps(
             {
-                "title": f"Account Value: ${total_value:,.2f}",
+                "title": f"Strategy Value: ${total_value:,.2f}",
                 "account_value": total_value,
                 "cash": cash,
             }
@@ -1152,26 +1203,74 @@ class LiveStrategyRunner:
 
     # ==================== SESSION MANAGEMENT ====================
 
+    def _is_stop_requested(self) -> bool:
+        """Poll PostgreSQL stop_requested flag or stopped/stopping status for cooperative shutdown."""
+        if not self.session_id:
+            return False
+        try:
+            import uuid
+            from sqlalchemy import select
+            from ...database.client import SyncSessionLocal
+            from ...database.orm_models import TradingSessionORM
+
+            with SyncSessionLocal() as check_db:
+                row = check_db.execute(
+                    select(
+                        TradingSessionORM.stop_requested,
+                        TradingSessionORM.status,
+                    ).where(
+                        TradingSessionORM.session_id == uuid.UUID(str(self.session_id))
+                    )
+                ).first()
+            if not row:
+                return False
+            stop_requested, status = row
+            return bool(stop_requested) or status in ("stopped", "stopping")
+        except Exception:
+            return False
+
     def _update_session_iteration(self):
-        """Update trading session document with latest iteration info."""
+        """Update trading session record in PostgreSQL with latest iteration info."""
         if not self.session_id:
             return
         try:
-            self.db.trading_sessions.update_one(
-                {"session_id": self.session_id},
-                {
-                    "$set": {
-                        "last_iteration_at": datetime.now(tz=timezone.utc),
-                        "updated_at": datetime.now(tz=timezone.utc),
-                        "status": "active",
-                    },
-                    "$inc": {"iteration_count": 1},
-                },
+            import uuid
+            from sqlalchemy import update
+            from ...database.orm_models import TradingSessionORM
+
+            now = datetime.now(tz=timezone.utc)
+            self.db.execute(
+                update(TradingSessionORM)
+                .where(
+                    TradingSessionORM.session_id == uuid.UUID(str(self.session_id)),
+                    TradingSessionORM.status.in_(["active", "pending"]),
+                )
+                .values(
+                    last_iteration_at=now,
+                    heartbeat_at=now,
+                    updated_at=now,
+                    status="active",
+                    iteration_count=TradingSessionORM.iteration_count + 1,
+                )
             )
+            self.db.commit()
         except Exception as e:
+            if self.db is not None:
+                self.db.rollback()
             logger.error(f"Error updating session: {e}")
 
     # ==================== UTILITIES ====================
+
+    @staticmethod
+    def _format_order_symbol(symbol: str, asset_type: str) -> str:
+        s = symbol.upper().strip()
+        if asset_type != "crypto":
+            return s
+        if "/" in s:
+            return s
+        if s.endswith("USD") and len(s) > 3 and s[:-3] in AVAILABLE_CRYPTO_ASSETS:
+            return f"{s[:-3]}/USD"
+        return f"{s}/USD"
 
     def _safe_get_cash(self) -> float:
         """Get cash with error handling."""

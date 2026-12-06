@@ -25,13 +25,27 @@ _EXTENDED_OPEN = time(4, 0)
 _EXTENDED_CLOSE = time(20, 0)
 
 
+def _is_crypto_symbol(symbol: str) -> bool:
+    s = symbol.upper().strip()
+    if s in _CRYPTO_SET:
+        return True
+    if "/" in s:
+        base = s.split("/", 1)[0]
+        if base in _CRYPTO_SET:
+            return True
+    for suffix in ("USD", "USDT", "USDC"):
+        if s.endswith(suffix) and len(s) > len(suffix) and s[: -len(suffix)] in _CRYPTO_SET:
+            return True
+    return False
+
+
 def classify_asset_type(symbols: List[str]) -> Literal["crypto", "stock"]:
     """Return 'crypto' if ALL symbols are crypto, otherwise 'stock'.
 
     Raises ValueError if the list mixes crypto and stock symbols.
     """
     validate_no_mixed_assets(symbols)
-    if all(s.upper() in _CRYPTO_SET for s in symbols):
+    if symbols and all(_is_crypto_symbol(s) for s in symbols):
         return "crypto"
     return "stock"
 
@@ -41,8 +55,8 @@ def validate_no_mixed_assets(symbols: List[str]) -> None:
     if not symbols:
         return
     upper = [s.upper() for s in symbols]
-    crypto = [s for s in upper if s in _CRYPTO_SET]
-    stock = [s for s in upper if s not in _CRYPTO_SET]
+    crypto = [s for s in upper if _is_crypto_symbol(s)]
+    stock = [s for s in upper if not _is_crypto_symbol(s)]
     if crypto and stock:
         raise ValueError(
             f"Strategies cannot mix crypto and stock symbols. "

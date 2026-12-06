@@ -1,74 +1,42 @@
 from datetime import datetime, timezone
-from typing import Dict, Any
-import asyncio
+from decimal import Decimal
 import logging
+from typing import Any, Dict
+import uuid
 
-# Use absolute imports instead of relative imports
-from ..config import *  # noqa: F403
+from sqlalchemy import select
+
+from ..database.client import AsyncSessionLocal
+from ..database.orm_models import BacktestORM, BacktestTradeORM
 from ..services.data_retrieval.data_manager import DataManager
 from ..utils.strategy_executor import StrategyExecutor
-from ..database.client import get_db
-from ..utils.db_executor import run_db_operation
+from ..worker import app as procrastinate_app
 
 logger = logging.getLogger(__name__)
-
-# Import the celery app from the main celery module
-from src.celery_app import celery_app  # noqa: E402
-
-
-# ==================== ASYNC HELPERS ====================
 
 
 async def _save_backtest_results(
     backtest_id: str, user_id: str, payload: Dict[str, Any], portfolio
 ) -> None:
-    """
-    Save backtest results to MongoDB asynchronously.
-    Maps StrategyPortfolio fields to the Backtest document format.
-    """
-    db = get_db()
-    collection = db["backtests"]
+    """Save backtest results and trades to PostgreSQL."""
+    bid = uuid.UUID(str(backtest_id))
+    uid = uuid.UUID(str(user_id))
 
-    # --- Map completed trades to TradeDetail format ---
-    trades = []
-    for i, trade in enumerate(portfolio.completed_trades):
-        trades.append(
-            {
-                "id": i + 1,
-                "position_id": trade.lot_id,
-                "symbol": trade.symbol,
-                "side": trade.trade_type.value
-                if hasattr(trade.trade_type, "value")
-                else str(trade.trade_type),
-                "entry_date": trade.entry_time.isoformat(),
-                "entry_price": float(trade.entry_price),
-                "exit_date": trade.exit_time.isoformat() if trade.exit_time else None,
-                "exit_price": float(trade.exit_price) if trade.exit_price else None,
-                "quantity": float(trade.quantity),
-                "pnl": float(trade.realized_pnl),
-                "return_pct": trade.realized_pnl_pct or 0.0,
-            }
-        )
+    equity_curve = [
+        {
+            "timestamp": snapshot.timestamp.isoformat(),
+            "value": float(snapshot.total_value),
+            "cash": float(snapshot.cash),
+            "positions_value": float(snapshot.positions_value),
+        }
+        for snapshot in portfolio.equity_curve
+    ]
 
-    # --- Map equity curve to EquityPoint format ---
-    equity_curve = []
-    for snapshot in portfolio.equity_curve:
-        equity_curve.append(
-            {
-                "timestamp": snapshot.timestamp.isoformat(),
-                "value": float(snapshot.total_value),
-                "cash": float(snapshot.cash),
-                "positions_value": float(snapshot.positions_value),
-            }
-        )
-
-    # --- Calculate derived metrics ---
     final_equity = (
         float(portfolio.equity_curve[-1].total_value)
         if portfolio.equity_curve
         else float(portfolio.current_cash)
     )
-
     winning_pnl = sum(
         float(t.realized_pnl) for t in portfolio.completed_trades if t.realized_pnl > 0
     )
@@ -80,7 +48,6 @@ async def _save_backtest_results(
         )
     )
     profit_factor = round(winning_pnl / losing_pnl, 4) if losing_pnl > 0 else 0.0
-
     perf = portfolio.performance
     stats = {
         "initial_capital": float(portfolio.initial_capital),
@@ -97,87 +64,97 @@ async def _save_backtest_results(
         "avg_loss": float(perf.avg_loss) if perf.avg_loss else None,
     }
 
-    # --- Build the backtest document ---
-    # Convert date/datetime objects to ISO strings for MongoDB compatibility
-    start_date = payload.get("start_date")
-    end_date = payload.get("end_date")
-    if hasattr(start_date, "isoformat"):
-        start_date = start_date.isoformat()
-    if hasattr(end_date, "isoformat"):
-        end_date = end_date.isoformat()
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            select(BacktestORM).where(BacktestORM.backtest_id == bid)
+        )
+        bt = res.scalar_one_or_none()
+        if bt:
+            bt.stats = stats
+            bt.equity_curve = equity_curve
+            bt.status = "completed"
+            bt.progress = 100
+            bt.completed_at = datetime.now(tz=timezone.utc)
+            bt.updated_at = datetime.now(tz=timezone.utc)
+        else:
+            bt = BacktestORM(
+                backtest_id=bid,
+                user_id=uid,
+                strategy_id=uuid.UUID(str(payload["strategy_id"]))
+                if payload.get("strategy_id")
+                else None,
+                strategy_name=payload.get("strategy_name"),
+                initial_capital=Decimal(str(payload.get("initial_capital", 10000))),
+                timeframe=payload.get("timeframe", "1d"),
+                start_date=datetime.fromisoformat(str(payload["start_date"])).date(),
+                end_date=datetime.fromisoformat(str(payload["end_date"])).date(),
+                data_provider=payload.get("data_provider", "alpaca"),
+                stats=stats,
+                equity_curve=equity_curve,
+                status="completed",
+                progress=100,
+                completed_at=datetime.now(tz=timezone.utc),
+            )
+            session.add(bt)
 
-    backtest_doc = {
-        "user_id": user_id,
-        "strategy_id": payload.get("strategy_id"),
-        "initial_capital": payload.get("initial_capital"),
-        "timeframe": payload.get("timeframe", "1d"),
-        "start_date": start_date,
-        "end_date": end_date,
-        "data_provider": payload.get("data_provider", "alpaca"),
-        "stats": stats,
-        "trades": trades,
-        "equity_curve": equity_curve,
-        "status": "completed",
-        "completed_at": datetime.now(tz=timezone.utc),
-        "updated_at": datetime.now(tz=timezone.utc),
-    }
-
-    await run_db_operation(
-        collection.update_one,
-        {"backtest_id": backtest_id},
-        {
-            "$set": backtest_doc,
-            "$setOnInsert": {
-                "backtest_id": backtest_id,
-                "created_at": datetime.now(tz=timezone.utc),
-            },
-        },
-        upsert=True,
-    )
-    logger.info(f"Saved backtest results to database: {backtest_id}")
+        for trade in portfolio.completed_trades:
+            session.add(
+                BacktestTradeORM(
+                    backtest_id=bid,
+                    position_id=str(trade.lot_id) if trade.lot_id else None,
+                    symbol=trade.symbol,
+                    side=trade.trade_type.value
+                    if hasattr(trade.trade_type, "value")
+                    else str(trade.trade_type),
+                    entry_date=trade.entry_time,
+                    entry_price=Decimal(str(trade.entry_price)),
+                    exit_date=trade.exit_time or trade.entry_time,
+                    exit_price=Decimal(str(trade.exit_price or trade.entry_price)),
+                    quantity=Decimal(str(trade.quantity)),
+                    pnl=Decimal(str(trade.realized_pnl)),
+                    return_pct=float(trade.realized_pnl_pct or 0.0),
+                )
+            )
+        await session.commit()
+    logger.info(f"Saved backtest results to PostgreSQL: {backtest_id}")
 
 
 async def _save_backtest_error(backtest_id: str, user_id: str, error: str) -> None:
-    """Save backtest failure status to MongoDB."""
-    db = get_db()
-    collection = db["backtest"]
-
-    await run_db_operation(
-        collection.update_one,
-        {"backtest_id": backtest_id},
-        {
-            "$set": {
-                "user_id": user_id,
-                "status": "failed",
-                "error": error,
-                "updated_at": datetime.now(tz=timezone.utc),
-            },
-            "$setOnInsert": {
-                "backtest_id": backtest_id,
-                "created_at": datetime.now(tz=timezone.utc),
-            },
-        },
-        upsert=True,
-    )
-    logger.info(f"Saved backtest error to database: {backtest_id}")
+    """Save backtest failure status to PostgreSQL."""
+    bid = uuid.UUID(str(backtest_id))
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            select(BacktestORM).where(BacktestORM.backtest_id == bid)
+        )
+        bt = res.scalar_one_or_none()
+        if bt:
+            bt.status = "failed"
+            bt.error = error
+            bt.updated_at = datetime.now(tz=timezone.utc)
+            await session.commit()
+    logger.info(f"Saved backtest error to PostgreSQL: {backtest_id}")
 
 
 async def _run_backtest_pipeline(payload: Dict[str, Any]):
-    """
-    Full async pipeline: fetch data → execute strategy → save results.
-    All async operations share a single event loop.
-    """
     backtest_id = str(payload["backtest_id"])
     user_id = str(payload["user_id"])
 
-    # 1. Fetch market data
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            select(BacktestORM).where(BacktestORM.backtest_id == uuid.UUID(backtest_id))
+        )
+        bt = res.scalar_one_or_none()
+        if bt:
+            bt.status = "running"
+            bt.progress = 10
+            await session.commit()
+
     data_manager = DataManager(
         keys=payload.get("encrypted_keys", {}),
         provider_name=payload.get("data_provider", "alpaca"),
     )
     config = payload["strategy_config"].get("config", payload["strategy_config"])
 
-    # Use dates from the payload (set at backtest runtime), NOT from strategy config
     start_date = payload.get("start_date")
     end_date = payload.get("end_date")
     if hasattr(start_date, "isoformat"):
@@ -191,9 +168,7 @@ async def _run_backtest_pipeline(payload: Dict[str, Any]):
         end_date=end_date,
         timeframe=payload.get("timeframe", config.get("timeframe", "1d")),
     )
-    logger.info(f"Fetched data: {data.shape}")
 
-    # 2. Execute strategy (pass pre-fetched data so executor skips re-fetch)
     executor = StrategyExecutor(
         strategy=payload["strategy_config"],
         data=data,
@@ -202,73 +177,25 @@ async def _run_backtest_pipeline(payload: Dict[str, Any]):
         data_provider=payload.get("data_provider", "alpaca"),
     )
     portfolio = await executor.execute_strategy()
-
-    # 3. Save results to database
     await _save_backtest_results(backtest_id, user_id, payload, portfolio)
-
     return portfolio
 
 
-# ==================== CELERY TASK ====================
-
-
-@celery_app.task(
-    bind=True,
+@procrastinate_app.task(
     name="src.tasks.backtest_task.run_backtest_task",
-    soft_time_limit=900,
-    time_limit=960,
-    autoretry_for=(ConnectionError, OSError),
-    retry_kwargs={"max_retries": 2, "countdown": 30},
+    queue="backtesting",
 )
-def run_backtest_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Celery task to execute a backtest.
-
-    Args:
-        payload: Dict containing:
-            - backtest_id: str
-            - user_id: str
-            - strategy_id: str
-            - strategy_config: dict
-            - initial_capital: float
-            - start_date: str
-            - end_date: str
-            - data_provider: str
-            - timeframe: str
-            - encrypted_keys: dict
-
-    Returns:
-        Dict with backtest results or error
-    """
+async def run_backtest_task(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Procrastinate async task to execute a backtest."""
     backtest_id = str(payload["backtest_id"])
-
     try:
         logger.info(f"Starting backtest task: {backtest_id}")
-        logger.info(f"Strategy Config: {payload['strategy_config']}")
-
-        # Run the full async pipeline (fetch → execute → save) in one event loop
-        asyncio.run(_run_backtest_pipeline(payload))
-
-        logger.info(f"Backtest completed and saved: {backtest_id}")
-
-        return {
-            "status": "success",
-            "backtest_id": backtest_id,
-        }
-
+        await _run_backtest_pipeline(payload)
+        return {"status": "success", "backtest_id": backtest_id}
     except Exception as e:
         logger.error(f"Backtest failed: {backtest_id}, error: {e}")
-
-        # Persist error status so the UI can show the failure
         try:
-            asyncio.run(
-                _save_backtest_error(backtest_id, payload.get("user_id", ""), str(e))
-            )
+            await _save_backtest_error(backtest_id, payload.get("user_id", ""), str(e))
         except Exception as save_err:
             logger.error(f"Failed to save error status: {save_err}")
-
-        return {
-            "status": "failed",
-            "backtest_id": backtest_id,
-            "error": str(e),
-        }
+        return {"status": "failed", "backtest_id": backtest_id, "error": str(e)}

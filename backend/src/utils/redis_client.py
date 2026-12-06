@@ -162,6 +162,10 @@ class RedisClient:
         logs = await self.redis.lrange(key, 0, -1)
         return logs
 
+    async def delete(self, *keys: str):
+        """Delete one or more keys."""
+        return await self.redis.delete(*keys)
+
     async def delete_backtest_data(self, backtest_id: str):
         """Clean up backtest data from Redis"""
         keys = [f"backtest:{backtest_id}", f"backtest:{backtest_id}:logs"]

@@ -385,9 +385,13 @@ export const tradingApi = {
     return apiClient.post('/api/trading/live', { strategy_id: strategyId });  
   },
 
-  async stopTrading(strategyId, taskId) {
-    console.log(`tradingApi.stopTrading() called for strategy ${strategyId}, task ${taskId}`);
-    return apiClient.post('/api/trading/stop', { strategy_id: strategyId, task_id: taskId || null });
+  async stopTrading(strategyId, taskId, mode = null) {
+    console.log(`tradingApi.stopTrading() called for strategy ${strategyId}, task ${taskId}, mode ${mode}`);
+    return apiClient.post('/api/trading/stop', {
+      strategy_id: strategyId || null,
+      task_id: taskId || null,
+      mode: mode || null,
+    });
   },
 
   async getActiveSessions() {
@@ -397,7 +401,23 @@ export const tradingApi = {
   async getSessionDetails(strategyId, mode) {
     const params = mode ? `?mode=${mode}` : '';
     return apiClient.get(`/api/trading/session/${strategyId}${params}`);
-  }
+  },
+
+  async getDashboardData(mode = 'paper') {
+    return apiClient.get(`/api/trading/dashboard?mode=${mode}`);
+  },
+
+  async getPositions(mode = 'paper') {
+    return apiClient.get(`/api/trading/positions?mode=${mode}`);
+  },
+
+  async liquidatePosition(symbol, strategyId, mode) {
+    return apiClient.post('/api/trading/positions/liquidate', {
+      symbol,
+      strategy_id: strategyId,
+      mode,
+    });
+  },
 };
 
 // 📈 MARKET DATA API
@@ -438,7 +458,7 @@ export const fetchDefaultStrategies = async () => {
   }
 };
 
-export const deployStrategy = async (strategyId, mode, dataProvider, initialCapital = 100000, extendedHours = false) => {
+export const deployStrategy = async (strategyId, mode, dataProvider, initialCapital = null, extendedHours = false) => {
   try {
     const payload = {
       strategy_id: strategyId,
@@ -457,9 +477,9 @@ export const deployStrategy = async (strategyId, mode, dataProvider, initialCapi
   }
 };
 
-export const stopStrategy = async (strategyId, taskId) => {
+export const stopStrategy = async (strategyId, taskId, mode = null) => {
     try {
-      const result = await tradingApi.stopTrading(strategyId, taskId);
+      const result = await tradingApi.stopTrading(strategyId, taskId, mode);
       return { success: true, data: result };
     } catch (error) {
       console.error(`Error stopping strategy:`, error);

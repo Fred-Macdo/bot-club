@@ -1,397 +1,315 @@
 from datetime import datetime, timezone
-from typing import List, Optional, Union, Dict, Any
-from bson import ObjectId
-from pymongo.database import Database
-from ..utils.db_executor import run_db_operation
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Union
+import uuid
 
-from ..models.backtest import (
-    Backtest,
-    BacktestSummary,
-    BacktestExecution,
-)
-from ..utils.mongo_helpers import PyObjectId
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-# Collection Names
-BACKTEST_COLLECTION = "backtest"
-STRATEGY_COLLECTION = "strategy"
+from ..database.orm_models import BacktestORM, BacktestTradeORM, DefaultStrategyORM, StrategyORM
+from ..models.backtest import Backtest, BacktestMetrics, BacktestSummary, EquityPoint, TradeDetail
 
 
-def execute_aggregate(collection, pipeline):
-    """Helper to execute aggregation synchronously in thread"""
-    cursor = collection.aggregate(pipeline)
-    return list(cursor)
+def _orm_to_backtest(obj: BacktestORM, trades: Optional[List[BacktestTradeORM]] = None) -> Backtest:
+    trade_details: List[TradeDetail] = []
+    if trades:
+        for t in trades:
+            trade_details.append(
+                TradeDetail(
+                    id=t.id,
+                    position_id=t.position_id,
+                    symbol=t.symbol,
+                    side=t.side,
+                    entry_date=t.entry_date,
+                    entry_price=float(t.entry_price),
+                    exit_date=t.exit_date,
+                    exit_price=float(t.exit_price) if t.exit_price is not None else None,
+                    quantity=float(t.quantity),
+                    pnl=float(t.pnl),
+                    return_pct=t.return_pct,
+                )
+            )
+    stats = obj.stats or {}
+    metrics = BacktestMetrics(
+        initial_capital=float(stats.get("initial_capital", obj.initial_capital)),
+        final_equity=float(stats.get("final_equity", obj.initial_capital)),
+        total_return=float(stats.get("total_return", 0.0)),
+        total_trades=int(stats.get("total_trades", 0)),
+        winning_trades=int(stats.get("winning_trades", 0)),
+        losing_trades=int(stats.get("losing_trades", 0)),
+        win_rate=float(stats.get("win_rate", 0.0)),
+        max_drawdown=float(stats.get("max_drawdown", 0.0)),
+        sharpe_ratio=float(stats.get("sharpe_ratio", 0.0)),
+        profit_factor=float(stats.get("profit_factor", 0.0)),
+        avg_win=stats.get("avg_win"),
+        avg_loss=stats.get("avg_loss"),
+    )
+    eq_points = [EquityPoint(**p) for p in (obj.equity_curve or [])]
+    return Backtest(
+        _id=str(obj.backtest_id),
+        user_id=str(obj.user_id),
+        strategy_id=str(obj.strategy_id) if obj.strategy_id else "",
+        initial_capital=float(obj.initial_capital),
+        timeframe=obj.timeframe,
+        start_date=obj.start_date.isoformat(),
+        end_date=obj.end_date.isoformat(),
+        data_provider=obj.data_provider,
+        stats=metrics,
+        trades=trade_details,
+        equity_curve=eq_points,
+        status=obj.status,
+        created_at=obj.created_at,
+        updated_at=obj.updated_at,
+    )
 
 
 async def create_backtest(
-    db: Database, user_id: Union[str, PyObjectId], backtest_data: dict
+    db: AsyncSession, user_id: Union[str, uuid.UUID], backtest_data: dict
 ) -> Backtest:
-    """Create a new backtest"""
-    print(f"DEBUG CRUD: Creating backtest for user_id: {user_id}")
-
-    backtest_collection = db[BACKTEST_COLLECTION]
-
-    # Ensure user_id is PyObjectId
-    if isinstance(user_id, str):
-        user_id = PyObjectId(user_id)
-
-    # Ensure strategy_id is PyObjectId
-    strategy_id = backtest_data.get("strategy_id")
-    if isinstance(strategy_id, str):
-        backtest_data["strategy_id"] = PyObjectId(strategy_id)
-
-    backtest_data["user_id"] = user_id
-    backtest_data["created_at"] = datetime.now(tz=timezone.utc)
-    backtest_data["updated_at"] = datetime.now(tz=timezone.utc)
-
-    try:
-        backtest = Backtest(**backtest_data)
-        result = await run_db_operation(
-            backtest_collection.insert_one, backtest.dict(by_alias=True)
-        )
-
-        # Retrieve the created backtest
-        created_backtest = await run_db_operation(
-            backtest_collection.find_one, {"_id": result.inserted_id}
-        )
-        print(f"DEBUG CRUD: Created backtest with ID: {result.inserted_id}")
-
-        return Backtest(**created_backtest)
-    except Exception as e:
-        print(f"DEBUG CRUD: Error creating backtest: {e}")
-        raise
+    uid = uuid.UUID(str(user_id))
+    sid = uuid.UUID(str(backtest_data["strategy_id"])) if backtest_data.get("strategy_id") else None
+    orm_obj = BacktestORM(
+        user_id=uid,
+        strategy_id=sid,
+        strategy_name=backtest_data.get("strategy_name"),
+        status=backtest_data.get("status", "pending"),
+        initial_capital=Decimal(str(backtest_data.get("initial_capital", 10000))),
+        timeframe=backtest_data.get("timeframe", "1d"),
+        start_date=datetime.fromisoformat(str(backtest_data["start_date"])).date()
+        if isinstance(backtest_data.get("start_date"), str)
+        else backtest_data["start_date"],
+        end_date=datetime.fromisoformat(str(backtest_data["end_date"])).date()
+        if isinstance(backtest_data.get("end_date"), str)
+        else backtest_data["end_date"],
+        data_provider=backtest_data.get("data_provider", "ALPACA"),
+        symbols=backtest_data.get("symbols", []),
+        strategy_config=backtest_data.get("strategy_config", {}),
+        stats=backtest_data.get("stats", {}),
+        equity_curve=backtest_data.get("equity_curve", []),
+    )
+    db.add(orm_obj)
+    await db.commit()
+    await db.refresh(orm_obj)
+    return _orm_to_backtest(orm_obj)
 
 
 async def get_backtest_by_id(
-    db: Database, backtest_id: Union[str, PyObjectId], user_id: Union[str, PyObjectId]
+    db: AsyncSession, backtest_id: Union[str, uuid.UUID], user_id: Union[str, uuid.UUID]
 ) -> Optional[Backtest]:
-    """Get a backtest by ID (ensuring user ownership)"""
-    print(f"DEBUG CRUD: Getting backtest {backtest_id} for user {user_id}")
-
-    backtest_collection = db[BACKTEST_COLLECTION]
-
-    # Ensure proper ObjectId types
-    if isinstance(backtest_id, str):
-        backtest_id = PyObjectId(backtest_id)
-    if isinstance(user_id, str):
-        user_id = PyObjectId(user_id)
-
     try:
-        backtest_doc = await run_db_operation(
-            backtest_collection.find_one, {"_id": backtest_id, "user_id": user_id}
-        )
+        bid = uuid.UUID(str(backtest_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
+        return None
 
-        if backtest_doc:
-            return Backtest(**backtest_doc)
+    result = await db.execute(
+        select(BacktestORM).where(
+            BacktestORM.backtest_id == bid, BacktestORM.user_id == uid
+        )
+    )
+    obj = result.scalar_one_or_none()
+    if not obj:
         return None
-    except Exception as e:
-        print(f"DEBUG CRUD: Error getting backtest: {e}")
-        return None
+
+    trades_res = await db.execute(
+        select(BacktestTradeORM).where(BacktestTradeORM.backtest_id == bid)
+    )
+    return _orm_to_backtest(obj, list(trades_res.scalars().all()))
 
 
 async def get_backtests_by_user_id(
-    db: Database, user_id: Union[str, PyObjectId], limit: int = 50, skip: int = 0
+    db: AsyncSession, user_id: Union[str, uuid.UUID], limit: int = 50, skip: int = 0
 ) -> List[BacktestSummary]:
-    """Get all backtests for a user with pagination"""
-    print(f"DEBUG CRUD: Getting backtests for user_id: {user_id}")
-
-    backtest_collection = db[BACKTEST_COLLECTION]
-
-    # Ensure proper ObjectId type
-    if isinstance(user_id, str):
-        user_id = PyObjectId(user_id)
-
     try:
-        # Aggregate to join with strategy collection for strategy name
-        pipeline = [
-            {"$match": {"user_id": user_id}},
-            {
-                "$lookup": {
-                    "from": STRATEGY_COLLECTION,
-                    "localField": "strategy_id",
-                    "foreignField": "_id",
-                    "as": "strategy",
-                }
-            },
-            {"$unwind": "$strategy"},
-            {
-                "$project": {
-                    "strategy_id": {"$toString": "$strategy_id"},
-                    "strategy_name": "$strategy.name",
-                    "total_return": "$stats.total_return",
-                    "sharpe_ratio": "$stats.sharpe_ratio",
-                    "max_drawdown": "$stats.max_drawdown",
-                    "total_trades": "$stats.total_trades",
-                    "start_date": 1,
-                    "end_date": 1,
-                    "created_at": 1,
-                }
-            },
-            {"$sort": {"created_at": -1}},
-            {"$skip": skip},
-            {"$limit": limit},
-        ]
-
-        # Run aggregation in thread pool using helper
-        backtests_raw = await run_db_operation(
-            execute_aggregate, backtest_collection, pipeline
-        )
-
-        backtests = []
-        for backtest_doc in backtests_raw:
-            backtest_doc["id"] = str(backtest_doc["_id"])
-            del backtest_doc["_id"]
-            backtests.append(BacktestSummary(**backtest_doc))
-
-        print(f"DEBUG CRUD: Found {len(backtests)} backtests for user")
-        return backtests
-    except Exception as e:
-        print(f"DEBUG CRUD: Error getting backtests: {e}")
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
         return []
+
+    stmt = (
+        select(BacktestORM, StrategyORM.name)
+        .outerjoin(StrategyORM, BacktestORM.strategy_id == StrategyORM.id)
+        .where(BacktestORM.user_id == uid)
+        .order_by(BacktestORM.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+    )
+    result = await db.execute(stmt)
+    summaries: List[BacktestSummary] = []
+    for bt, strat_name in result.all():
+        stats = bt.stats or {}
+        summaries.append(
+            BacktestSummary(
+                id=str(bt.backtest_id),
+                strategy_id=str(bt.strategy_id) if bt.strategy_id else "",
+                strategy_name=bt.strategy_name or strat_name or "Strategy",
+                total_return=float(stats.get("total_return", 0.0)),
+                sharpe_ratio=float(stats.get("sharpe_ratio", 0.0)),
+                max_drawdown=float(stats.get("max_drawdown", 0.0)),
+                total_trades=int(stats.get("total_trades", 0)),
+                start_date=bt.start_date.isoformat(),
+                end_date=bt.end_date.isoformat(),
+                created_at=bt.created_at,
+            )
+        )
+    return summaries
 
 
 async def get_backtests_by_strategy_id(
-    db: Database,
-    strategy_id: Union[str, PyObjectId],
-    user_id: Union[str, PyObjectId],
+    db: AsyncSession,
+    strategy_id: Union[str, uuid.UUID],
+    user_id: Union[str, uuid.UUID],
     limit: int = 10,
 ) -> List[BacktestSummary]:
-    """Get backtests for a specific strategy"""
-    print(f"DEBUG CRUD: Getting backtests for strategy_id: {strategy_id}")
-
-    backtest_collection = db[BACKTEST_COLLECTION]
-
-    # Ensure proper ObjectId types
-    if isinstance(strategy_id, str):
-        strategy_id = PyObjectId(strategy_id)
-    if isinstance(user_id, str):
-        user_id = PyObjectId(user_id)
-
     try:
-        pipeline = [
-            {"$match": {"strategy_id": strategy_id, "user_id": user_id}},
-            {
-                "$lookup": {
-                    "from": STRATEGY_COLLECTION,
-                    "localField": "strategy_id",
-                    "foreignField": "_id",
-                    "as": "strategy",
-                }
-            },
-            {"$unwind": "$strategy"},
-            {
-                "$project": {
-                    "strategy_id": {"$toString": "$strategy_id"},
-                    "strategy_name": "$strategy.name",
-                    "total_return": "$stats.total_return",
-                    "sharpe_ratio": "$stats.sharpe_ratio",
-                    "max_drawdown": "$stats.max_drawdown",
-                    "total_trades": "$stats.total_trades",
-                    "start_date": 1,
-                    "end_date": 1,
-                    "created_at": 1,
-                }
-            },
-            {"$sort": {"created_at": -1}},
-            {"$limit": limit},
-        ]
-
-        backtests_raw = await run_db_operation(
-            execute_aggregate, backtest_collection, pipeline
-        )
-
-        backtests = []
-        for backtest_doc in backtests_raw:
-            backtest_doc["id"] = str(backtest_doc["_id"])
-            del backtest_doc["_id"]
-            backtests.append(BacktestSummary(**backtest_doc))
-
-        return backtests
-    except Exception as e:
-        print(f"DEBUG CRUD: Error getting backtests by strategy: {e}")
+        sid = uuid.UUID(str(strategy_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
         return []
+
+    stmt = (
+        select(BacktestORM, StrategyORM.name)
+        .outerjoin(StrategyORM, BacktestORM.strategy_id == StrategyORM.id)
+        .where(BacktestORM.strategy_id == sid, BacktestORM.user_id == uid)
+        .order_by(BacktestORM.created_at.desc())
+        .limit(limit)
+    )
+    result = await db.execute(stmt)
+    summaries: List[BacktestSummary] = []
+    for bt, strat_name in result.all():
+        stats = bt.stats or {}
+        summaries.append(
+            BacktestSummary(
+                id=str(bt.backtest_id),
+                strategy_id=str(bt.strategy_id) if bt.strategy_id else "",
+                strategy_name=bt.strategy_name or strat_name or "Strategy",
+                total_return=float(stats.get("total_return", 0.0)),
+                sharpe_ratio=float(stats.get("sharpe_ratio", 0.0)),
+                max_drawdown=float(stats.get("max_drawdown", 0.0)),
+                total_trades=int(stats.get("total_trades", 0)),
+                start_date=bt.start_date.isoformat(),
+                end_date=bt.end_date.isoformat(),
+                created_at=bt.created_at,
+            )
+        )
+    return summaries
 
 
 async def update_backtest(
-    db: Database,
-    backtest_id: Union[str, PyObjectId],
-    user_id: Union[str, PyObjectId],
+    db: AsyncSession,
+    backtest_id: Union[str, uuid.UUID],
+    user_id: Union[str, uuid.UUID],
     update_data: dict,
 ) -> Optional[Backtest]:
-    """Update a backtest"""
-    print(f"DEBUG CRUD: Updating backtest {backtest_id}")
-
-    backtest_collection = db[BACKTEST_COLLECTION]
-
-    # Ensure proper ObjectId types
-    if isinstance(backtest_id, str):
-        backtest_id = PyObjectId(backtest_id)
-    if isinstance(user_id, str):
-        user_id = PyObjectId(user_id)
-
     try:
-        update_data["updated_at"] = datetime.now(tz=timezone.utc)
+        bid = uuid.UUID(str(backtest_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
+        return None
 
-        result = await run_db_operation(
-            backtest_collection.update_one,
-            {"_id": backtest_id, "user_id": user_id},
-            {"$set": update_data},
+    result = await db.execute(
+        select(BacktestORM).where(
+            BacktestORM.backtest_id == bid, BacktestORM.user_id == uid
         )
+    )
+    obj = result.scalar_one_or_none()
+    if not obj:
+        return None
 
-        if result.modified_count > 0:
-            updated_backtest = await run_db_operation(
-                backtest_collection.find_one, {"_id": backtest_id}
-            )
-            return Backtest(**updated_backtest)
-        return None
-    except Exception as e:
-        print(f"DEBUG CRUD: Error updating backtest: {e}")
-        return None
+    for k, v in update_data.items():
+        if hasattr(obj, k):
+            setattr(obj, k, v)
+    obj.updated_at = datetime.now(tz=timezone.utc)
+    await db.commit()
+    await db.refresh(obj)
+    return _orm_to_backtest(obj)
 
 
 async def delete_backtest(
-    db: Database, backtest_id: Union[str, PyObjectId], user_id: Union[str, PyObjectId]
+    db: AsyncSession, backtest_id: Union[str, uuid.UUID], user_id: Union[str, uuid.UUID]
 ) -> bool:
-    """Delete a backtest"""
-    print(f"DEBUG CRUD: Deleting backtest {backtest_id}")
-
-    backtest_collection = db[BACKTEST_COLLECTION]
-
-    # Ensure proper ObjectId types
-    if isinstance(backtest_id, str):
-        backtest_id = PyObjectId(backtest_id)
-    if isinstance(user_id, str):
-        user_id = PyObjectId(user_id)
-
     try:
-        result = await run_db_operation(
-            backtest_collection.delete_one, {"_id": backtest_id, "user_id": user_id}
-        )
-
-        return result.deleted_count > 0
-    except Exception as e:
-        print(f"DEBUG CRUD: Error deleting backtest: {e}")
+        bid = uuid.UUID(str(backtest_id))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
         return False
+
+    result = await db.execute(
+        delete(BacktestORM).where(
+            BacktestORM.backtest_id == bid, BacktestORM.user_id == uid
+        )
+    )
+    await db.commit()
+    return (result.rowcount or 0) > 0
 
 
 async def get_backtest_count_by_user(
-    db: Database, user_id: Union[str, PyObjectId]
+    db: AsyncSession, user_id: Union[str, uuid.UUID]
 ) -> int:
-    """Get total backtest count for a user"""
-    backtest_collection = db[BACKTEST_COLLECTION]
-
-    if isinstance(user_id, str):
-        user_id = PyObjectId(user_id)
-
     try:
-        count = await run_db_operation(
-            backtest_collection.count_documents, {"user_id": user_id}
-        )
-        return count
-    except Exception as e:
-        print(f"DEBUG CRUD: Error counting backtests: {e}")
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
         return 0
 
-
-async def create_backtest_execution(db: Database, execution: BacktestExecution) -> str:
-    """Create a new backtest execution record"""
-    collection = db["backtest_executions"]
-
-    execution_dict = execution.dict(by_alias=True)
-    result = await run_db_operation(collection.insert_one, execution_dict)
-
-    return str(result.inserted_id)
-
-
-async def update_backtest_execution(
-    db: Database, backtest_id: str, update_data: dict
-) -> bool:
-    """Update backtest execution record"""
-    collection = db["backtest_executions"]
-
-    update_data["updated_at"] = datetime.now(tz=timezone.utc)
-
-    result = await run_db_operation(
-        collection.update_one, {"_id": ObjectId(backtest_id)}, {"$set": update_data}
+    result = await db.execute(
+        select(func.count()).select_from(BacktestORM).where(BacktestORM.user_id == uid)
     )
-
-    return result.modified_count > 0
-
-
-async def get_backtest_execution(
-    db: Database, backtest_id: str, user_id: str
-) -> Optional[BacktestExecution]:
-    """Get backtest execution by ID"""
-    collection = db["backtest_executions"]
-
-    execution_data = await run_db_operation(
-        collection.find_one,
-        {"_id": ObjectId(backtest_id), "user_id": ObjectId(user_id)},
-    )
-
-    if execution_data:
-        return BacktestExecution(**execution_data)
-    return None
+    return int(result.scalar_one() or 0)
 
 
-async def get_backtest_results_from_db(db: Database, backtest_id: str):
-    """Helper to fetch backtest results from a specific backtest execution."""
-    return await run_db_operation(
-        db.backtest_executions.find_one, {"backtest_id": backtest_id}
-    )
+async def get_backtest_results_from_db(db: AsyncSession, backtest_id: str) -> Optional[dict]:
+    try:
+        bid = uuid.UUID(str(backtest_id))
+    except ValueError:
+        return None
+    result = await db.execute(select(BacktestORM).where(BacktestORM.backtest_id == bid))
+    obj = result.scalar_one_or_none()
+    if not obj:
+        return None
+    return {
+        "backtest_id": str(obj.backtest_id),
+        "status": obj.status,
+        "progress": obj.progress,
+        "error": obj.error,
+        "stats": obj.stats,
+        "equity_curve": obj.equity_curve,
+        "logs": obj.logs,
+    }
 
 
 async def get_strategy_for_backtest(
-    db: Database, strategy_id_str: str, user_id: ObjectId
+    db: AsyncSession, strategy_id_str: str, user_id: Union[str, uuid.UUID]
 ) -> Optional[Dict[str, Any]]:
-    # Add debug logging to see exactly what we're searching for
-    print(f"\n[DEBUG] Searching for strategy with ID: {strategy_id_str}")
-    collections = await run_db_operation(db.list_collection_names)
-    print(f"[DEBUG] Collection names: {collections}\n")
-
     try:
-        strategy_obj_id = ObjectId(strategy_id_str)
-    except Exception:
-        print(f"[DEBUG] Invalid ObjectId format: {strategy_id_str}")
+        sid = uuid.UUID(str(strategy_id_str))
+        uid = uuid.UUID(str(user_id))
+    except ValueError:
         return None
 
-    # Check the 'strategy' collection (singular)
-    user_strategy = await run_db_operation(
-        db.strategy.find_one,
-        {
-            "_id": strategy_obj_id,
-            "$or": [{"user_id": user_id}, {"user_id": str(user_id)}],
-        },
+    res = await db.execute(
+        select(StrategyORM).where(StrategyORM.id == sid, StrategyORM.user_id == uid)
     )
+    strat = res.scalar_one_or_none()
+    if strat:
+        return {
+            "_id": str(strat.id),
+            "id": str(strat.id),
+            "user_id": str(strat.user_id),
+            "name": strat.name,
+            "description": strat.description,
+            "config": strat.config,
+        }
 
-    if user_strategy:
-        print(f"[DEBUG] Found in 'strategy' collection: {user_strategy['name']}")
-        return user_strategy
-
-    # If not found in 'strategy', try 'strategies' (plural) as fallback
-    user_strategy_plural = await run_db_operation(
-        db.strategies.find_one,
-        {
-            "_id": strategy_obj_id,
-            "$or": [{"user_id": user_id}, {"user_id": str(user_id)}],
-        },
+    def_res = await db.execute(
+        select(DefaultStrategyORM).where(DefaultStrategyORM.id == sid)
     )
+    default_strat = def_res.scalar_one_or_none()
+    if default_strat:
+        return {
+            "_id": str(default_strat.id),
+            "id": str(default_strat.id),
+            "name": default_strat.template_name,
+            "description": default_strat.template_description,
+            "config": default_strat.yaml_config,
+        }
 
-    if user_strategy_plural:
-        print(
-            f"[DEBUG] Found in 'strategies' collection: {user_strategy_plural['name']}"
-        )
-        return user_strategy_plural
-
-    # Try default strategies collection
-    default_strategy = await run_db_operation(
-        db.default_strategies.find_one, {"_id": strategy_obj_id}
-    )
-
-    if default_strategy:
-        print(
-            f"[DEBUG] Found in 'default_strategies' collection: {default_strategy['name']}"
-        )
-        return default_strategy
-
-    print(f"[DEBUG] No strategy found with ID: {strategy_id_str}")
     return None

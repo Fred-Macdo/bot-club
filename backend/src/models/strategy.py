@@ -1,15 +1,14 @@
 from datetime import datetime, timezone
 from typing import List, Optional, Any, Dict, Union
 from enum import Enum
+import uuid
 from pydantic import BaseModel, Field, field_validator, ConfigDict, BeforeValidator
 from typing_extensions import Annotated
-from bson import ObjectId
-# import uuid
 
 from ..utils.asset_classifier import validate_no_mixed_assets
 
-# Helper for ObjectId handling
-PyObjectId = Annotated[str, BeforeValidator(str)]
+# Helper for UUID/string ID handling
+PyObjectId = Annotated[str, BeforeValidator(lambda v: str(v) if v is not None else str(uuid.uuid4()))]
 
 
 class AccountTypeEnum(str, Enum):
@@ -164,7 +163,7 @@ class StrategyResponse(BaseModel):
 class Strategy(BaseModel):
     """Main strategy model"""
 
-    id: PyObjectId = Field(default_factory=ObjectId, alias="_id")
+    id: PyObjectId = Field(default_factory=lambda: str(uuid.uuid4()), alias="_id")
     user_id: PyObjectId = Field(..., description="User who owns this strategy")
     name: str = Field(..., min_length=1, max_length=100, description="Strategy name")
     description: Optional[str] = Field(
@@ -189,8 +188,8 @@ class Strategy(BaseModel):
 
     class Config:
         validate_by_name = True
+        from_attributes = True
         arbitrary_types_allowed = True
-        json_encoders = {ObjectId: str}
 
 
 class UserStrategy(BaseModel):

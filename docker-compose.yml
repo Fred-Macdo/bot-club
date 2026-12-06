@@ -9,93 +9,34 @@ services:
       - ./backend:/app # Mounts the host's backend directory to /app in the container
     env_file:
       - ./backend/.env  # This loads all environment variables including CONFIG_ENCRYPTION_KEY
-    environment: 
-      - MONGO_URL=mongodb://mongo:27017/bot_club_db # Added a database name
-      - REDIS_URL=redis://redis:6379/0
-      - LOCAL_DB=true
-      - MONGO_DB_NAME=bot_club_db
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-bot_club_db}
       - NODE_ENV=development
       - SERVICE_NAME=backend
-
     depends_on:
-      - mongo
-      - redis
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
-
-  # Celery Worker for executing trading tasks
-  celery_worker:
+  # Procrastinate Worker for executing trading & backtest tasks (PostgreSQL-backed)
+  worker:
     build:
       context: ./backend
       dockerfile: Dockerfile
     working_dir: /app
-    # Concurrency 2 to allow control tasks (stop) while a strategy is running
-    # We manage Alpaca connection limits via Redis lock in the task itself
-    command: celery -A src.celery_app worker --loglevel=info --concurrency=2 -Q live_trading,paper_trading,backtesting,control
+    command: python -m procrastinate --app=src.worker.app worker --concurrency=4 --queues=live_trading,paper_trading,backtesting
     stop_grace_period: 120s
     volumes:
       - ./backend:/app
     env_file:
       - ./backend/.env
     environment:
-      - MONGO_URL=mongodb://mongo:27017
-      - MONGO_DB=bot_club_db
-      - REDIS_URL=redis://redis:6379/0
-      - LOCAL_DB=true
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-bot_club_db}
       - NODE_ENV=development
-      - SERVICE_NAME=celery_worker
+      - SERVICE_NAME=worker
     depends_on:
-      - mongo
-      - redis
-    restart: unless-stopped
-
-  # Celery Beat for scheduled tasks
-  celery_beat:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    working_dir: /app
-    command: celery -A src.celery_app beat -S redbeat.RedBeatScheduler --loglevel=info
-    volumes:
-      - ./backend:/app
-    env_file:
-      - ./backend/.env
-    environment:
-      - MONGO_URL=mongodb://mongo:27017
-      - MONGO_DB=bot_club_db
-      - REDIS_URL=redis://redis:6379/0
-      - LOCAL_DB=true
-      - NODE_ENV=development
-      - SERVICE_NAME=celery_beat
-    depends_on:
-      - mongo
-      - redis
-      - celery_worker
-    restart: unless-stopped
-
-  # Flower for monitoring Celery tasks
-  flower:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    working_dir: /app
-    command: celery -A src.celery_app flower --port=5555 --basic-auth=${FLOWER_USER:-admin}:${FLOWER_PASSWORD:-changeme}
-    ports:
-      - "5555:5555"
-    volumes:
-      - ./backend:/app
-    env_file:
-      - ./backend/.env
-    environment:
-      - MONGO_URL=mongodb://mongo:27017
-      - MONGO_DB=bot_club_db
-      - REDIS_URL=redis://redis:6379/0
-      - LOCAL_DB=true
-      - NODE_ENV=development
-      - SERVICE_NAME=flower
-    depends_on:
-      - redis
-      - celery_worker
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
   frontend:
@@ -114,40 +55,23 @@ services:
       - backend
     restart: unless-stopped
 
-  mongo:
-    image: mongo:6.0 # Using a specific version is good practice
+  postgres:
+    image: postgres:16-alpine
     ports:
-      - "27017:27017"
+      - "5432:5432"
     environment:
-      - MONGO_INITDB_DATABASE=bot_club_db
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-bot_club_db}
     volumes:
-      - mongo_data:/data/db
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-bot_club_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
     restart: unless-stopped
 
-  mongo-express:
-    image: mongo-express:latest
-    ports:
-      - "8081:8081"
-    environment:
-      - ME_CONFIG_MONGODB_SERVER=mongo
-      - ME_CONFIG_MONGODB_PORT=27017
-      - ME_CONFIG_BASICAUTH_USERNAME=${ME_ADMIN_USER:-admin}
-      - ME_CONFIG_BASICAUTH_PASSWORD=${ME_ADMIN_PASSWORD:-changeme}
-    depends_on:
-      - mongo
-    restart: unless-stopped
-    profiles:
-      - dev  # Only starts with: docker compose --profile dev up
-
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    restart: unless-stopped
-  
 volumes:
-  mongo_data: {}
-  redis_data: {}
+  postgres_data: {}
 

@@ -1,5 +1,5 @@
-# Use an official Python runtime as a parent image
-FROM python:3.12-slim
+# Use the latest official Python slim runtime as a parent image
+FROM python:slim
 
 # Install dumb-init for proper PID 1 signal handling
 RUN apt-get update && apt-get install -y --no-install-recommends dumb-init && rm -rf /var/lib/apt/lists/*

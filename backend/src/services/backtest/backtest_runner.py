@@ -1,30 +1,24 @@
-from datetime import datetime, timezone
-from typing import Optional, Dict, Any
-import uuid
-from bson import ObjectId
-
-from ...models.user_config import ConfigEncryption
-
-from ...models.user_config import UserConfigInDB
-from ...models.strategy import Strategy
-from ...models.backtest import BacktestStatus
-from ...tasks.backtest_task import run_backtest_task
-
+from datetime import date, datetime, timezone
+from decimal import Decimal
 import logging
+from typing import Any, Dict, Optional
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ...database.orm_models import BacktestORM, DefaultStrategyORM, StrategyORM, UserConfigORM
+from ...models.strategy import Strategy
+from ...models.user_config import ConfigEncryption
+from ...tasks.backtest_task import run_backtest_task
 
 logger = logging.getLogger(__name__)
 
 
 class BacktestRunner:
-    """Orchestrates backtest execution"""
+    """Orchestrates backtest execution via PostgreSQL + Procrastinate."""
 
-    def __init__(self, db):
-        """
-        Initialize BacktestRunner with async database.
-
-        Args:
-            db: AsyncMongoClient database instance
-        """
+    def __init__(self, db: AsyncSession):
         self.db = db
 
     async def run_backtest(
@@ -37,86 +31,133 @@ class BacktestRunner:
         data_provider: str = "alpaca",
         timeframe: str = "1d",
     ) -> Dict[str, Any]:
-        """
-        Main entry point for running a backtest.
-
-        Args:
-            user_id: The user's ID
-            strategy_id: The strategy ID to backtest
-            initial_capital: Starting capital for the backtest
-            start_date: Backtest start date (YYYY-MM-DD)
-            end_date: Backtest end date (YYYY-MM-DD)
-            data_provider: Data source (alpaca, polygon, yahoo)
-            timeframe: Trading timeframe (1d, 1h, 15m, etc.)
-
-        Returns:
-            Dict with backtest_id and status
-        """
         try:
-            # 1. Fetch user API keys (encrypted)
-            user_config_doc = self.db.user_config.find_one({"user_id": user_id})
+            uid = uuid.UUID(str(user_id))
+            sid = uuid.UUID(str(strategy_id))
 
-            logger.info(
-                f"Fetched user credentials for backtest: user_id={user_config_doc}"
+            cfg_res = await self.db.execute(
+                select(UserConfigORM).where(UserConfigORM.user_id == uid)
             )
-            if not user_config_doc:
+            user_config = cfg_res.scalar_one_or_none()
+            if not user_config:
                 raise ValueError("User configuration not found")
 
-            # 2. Get strategy
-            strategy_doc = self.db.strategy.find_one({"_id": ObjectId(strategy_id)})
-            logger.info(
-                f"Fetched strategy for backtest: strategy_id={strategy_id}, strategy_doc={strategy_doc}"
+            strat_res = await self.db.execute(
+                select(StrategyORM).where(StrategyORM.id == sid)
             )
-            if not strategy_doc:
-                raise ValueError("Strategy not found")
+            strategy_obj = strat_res.scalar_one_or_none()
+            strategy_name = strategy_obj.name if strategy_obj else None
+            strategy_config = strategy_obj.config if strategy_obj else None
 
-            # 4. Prepare payload for Celery task
+            if not strategy_obj:
+                def_res = await self.db.execute(
+                    select(DefaultStrategyORM).where(DefaultStrategyORM.id == sid)
+                )
+                default_obj = def_res.scalar_one_or_none()
+                if not default_obj:
+                    raise ValueError("Strategy not found")
+                strategy_name = default_obj.template_name
+                strategy_config = default_obj.yaml_config
+
+            backtest_id = uuid.uuid4()
+            parsed_start = (
+                date.fromisoformat(start_date)
+                if isinstance(start_date, str)
+                else start_date
+            )
+            parsed_end = (
+                date.fromisoformat(end_date)
+                if isinstance(end_date, str)
+                else end_date
+            )
+
+            bt_row = BacktestORM(
+                backtest_id=backtest_id,
+                user_id=uid,
+                strategy_id=sid,
+                strategy_name=strategy_name,
+                status="pending",
+                progress=0,
+                initial_capital=Decimal(str(initial_capital)),
+                timeframe=timeframe,
+                start_date=parsed_start,
+                end_date=parsed_end,
+                data_provider=data_provider,
+                symbols=strategy_config.get("symbols", []),
+                strategy_config=strategy_config,
+            )
+            self.db.add(bt_row)
+            await self.db.commit()
+
+            alpaca_api_key = (
+                user_config.alpaca_live_api_key or user_config.alpaca_paper_api_key
+                if user_config
+                else None
+            )
+            alpaca_secret_enc = (
+                user_config.alpaca_live_secret_key or user_config.alpaca_paper_secret_key
+                if user_config
+                else None
+            )
+
             task_payload = {
-                "backtest_id": str(uuid.uuid4()),
-                "user_id": str(user_id),
-                "strategy_id": str(strategy_id),
-                "strategy_config": strategy_doc["config"],
+                "backtest_id": str(backtest_id),
+                "user_id": str(uid),
+                "strategy_id": str(sid),
+                "strategy_name": strategy_name,
+                "strategy_config": strategy_config,
                 "initial_capital": initial_capital,
-                "start_date": start_date,
-                "end_date": end_date,
+                "start_date": parsed_start.isoformat(),
+                "end_date": parsed_end.isoformat(),
                 "data_provider": data_provider,
                 "timeframe": timeframe,
                 "encrypted_keys": {
-                    "alpaca_live_api_key": user_config_doc.get("alpaca_live_api_key"),
+                    "alpaca_live_api_key": alpaca_api_key,
                     "alpaca_live_secret_key": ConfigEncryption.decrypt_value(
-                        user_config_doc.get("alpaca_live_secret_key", "")
-                    ),
+                        alpaca_secret_enc
+                    )
+                    if alpaca_secret_enc
+                    else "",
                     "polygon_secret_key": ConfigEncryption.decrypt_value(
-                        user_config_doc.get("polygon_secret_key", "")
-                    ),
+                        user_config.polygon_api_key
+                    )
+                    if user_config and user_config.polygon_api_key
+                    else "",
                 },
             }
-            logger.info(f"Backtest task payload prepared: {task_payload}")
 
-            # 5. Dispatch Celery task
-            task = run_backtest_task.delay(task_payload)
+            job_id = await run_backtest_task.defer_async(payload=task_payload)
 
             return {
-                "backtest_id": str(task_payload["backtest_id"]),
-                "task_id": task.id,
+                "backtest_id": str(backtest_id),
+                "task_id": str(job_id),
                 "status": "pending",
                 "message": "Backtest queued successfully",
             }
-
         except Exception as e:
             logger.error(f"Failed to start backtest: {e}")
             raise
 
     async def _get_strategy(self, strategy_id: str) -> Optional[Strategy]:
-        """Fetch strategy from database"""
         try:
-            strategy_doc = await self.db["strategies"].find_one(
-                {"_id": ObjectId(strategy_id)}
-            )
-            if strategy_doc:
-                return Strategy(**strategy_doc)
+            sid = uuid.UUID(str(strategy_id))
+            res = await self.db.execute(select(StrategyORM).where(StrategyORM.id == sid))
+            obj = res.scalar_one_or_none()
+            if obj:
+                return Strategy(
+                    _id=str(obj.id),
+                    user_id=str(obj.user_id),
+                    name=obj.name,
+                    description=obj.description or "",
+                    config=obj.config,
+                    is_active=obj.is_active,
+                    is_paper=obj.is_paper,
+                    created_at=obj.created_at,
+                    updated_at=obj.updated_at,
+                )
         except Exception:
             pass
+        return None
 
         # Fallback to default strategies
         strategy_doc = await self.db["default_strategies"].find_one(

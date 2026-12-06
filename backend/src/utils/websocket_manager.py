@@ -1,24 +1,28 @@
 """
-WebSocket manager for streaming Celery task logs via Redis Streams.
-Refactored to use FastAPI WebSockets instead of aiohttp.
+WebSocket manager for streaming task logs via PostgreSQL session_events + LISTEN/NOTIFY.
+Preserves the exact /ws/task/{task_id}?last_id=0&token=... contract for the React frontend.
 """
 
 import asyncio
 import json
 import logging
-from typing import Optional
+import os
+from typing import Dict, Optional, Set
+
+import asyncpg
 from fastapi import WebSocket, WebSocketDisconnect
 from jose import JWTError, jwt
-from redis.asyncio import Redis
-from ..config import REDIS_URL
+from sqlalchemy import select
+
+from ..config import get_psycopg_conninfo
+from ..database.client import AsyncSessionLocal
+from ..database.orm_models import SessionEventORM
 
 logger = logging.getLogger(__name__)
 
 
 def verify_ws_token(token: str) -> Optional[str]:
     """Verify JWT token from WebSocket query param. Returns user_id or None."""
-    import os
-
     secret = os.getenv("JWT_SECRET_KEY")
     if not secret:
         return None
@@ -31,19 +35,83 @@ def verify_ws_token(token: str) -> Optional[str]:
 
 class WebSocketManager:
     """
-    Manages WebSocket connections and streams logs from Redis Streams.
-    Each WebSocket connection independently reads from its task's stream.
+    Manages WebSocket connections and fans out PostgreSQL LISTEN/NOTIFY events
+    from a single shared asyncpg connection per backend process.
     """
 
     def __init__(self):
-        # No need to track connections - each WebSocket endpoint handles its own
-        # No shared Redis client - each connection gets its own
-        # Simplified architecture: stateless manager
-        pass
+        self._listener_conn: Optional[asyncpg.Connection] = None
+        self._subscribers: Dict[str, Set[asyncio.Queue]] = {}
+        self._listened_channels: Set[str] = set()
+        self._lock = asyncio.Lock()
+
+    async def start(self) -> None:
+        """Open a shared asyncpg connection for LISTEN/NOTIFY."""
+        if self._listener_conn is not None and not self._listener_conn.is_closed():
+            return
+        self._listener_conn = await asyncpg.connect(get_psycopg_conninfo())
+
+    async def stop(self) -> None:
+        """Close the shared asyncpg listener connection."""
+        if self._listener_conn is not None and not self._listener_conn.is_closed():
+            await self._listener_conn.close()
+        self._listener_conn = None
+        self._listened_channels.clear()
+
+    def _on_notify(
+        self,
+        connection: asyncpg.Connection,
+        pid: int,
+        channel: str,
+        payload: str,
+    ) -> None:
+        # channel format: task_<task_id_with_underscores>
+        queues = self._subscribers.get(channel)
+        if not queues:
+            return
+        for q in list(queues):
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+    async def _subscribe(self, task_id: str) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=500)
+        channel = f"task_{task_id.replace('-', '_')}"
+        async with self._lock:
+            self._subscribers.setdefault(channel, set()).add(queue)
+            if (
+                self._listener_conn is not None
+                and not self._listener_conn.is_closed()
+                and channel not in self._listened_channels
+            ):
+                await self._listener_conn.add_listener(channel, self._on_notify)
+                self._listened_channels.add(channel)
+        return queue
+
+    async def _unsubscribe(self, task_id: str, queue: asyncio.Queue) -> None:
+        channel = f"task_{task_id.replace('-', '_')}"
+        async with self._lock:
+            subs = self._subscribers.get(channel)
+            if subs:
+                subs.discard(queue)
+                if not subs:
+                    self._subscribers.pop(channel, None)
+                    if (
+                        self._listener_conn is not None
+                        and not self._listener_conn.is_closed()
+                        and channel in self._listened_channels
+                    ):
+                        try:
+                            await self._listener_conn.remove_listener(
+                                channel, self._on_notify
+                            )
+                        except Exception:
+                            pass
+                        self._listened_channels.discard(channel)
 
     async def connect(self, websocket: WebSocket, task_id: str, last_id: str = "0"):
         """Accept WebSocket connection with optional token authentication."""
-        # Extract token from query params for auth
         token = websocket.query_params.get("token")
         if token:
             user_id = verify_ws_token(token)
@@ -51,7 +119,6 @@ class WebSocketManager:
                 await websocket.close(code=4001, reason="Invalid token")
                 return
         else:
-            # Allow unauthenticated in dev; log warning
             logger.warning(f"WebSocket connection without token for task={task_id}")
 
         await self.handle_task_logs(websocket, task_id, last_id=last_id)
@@ -59,43 +126,51 @@ class WebSocketManager:
     async def handle_task_logs(
         self, websocket: WebSocket, task_id: str, last_id: str = "0"
     ):
-        """
-        Handle WebSocket connection for a specific task's logs.
-        Reads from Redis Stream and forwards to client with reconnection support.
-
-        Args:
-            websocket: FastAPI WebSocket connection
-            task_id: Celery task ID
-            last_id: Last message ID client received (for reconnection catch-up)
-        """
         await websocket.accept()
-
-        # Each connection gets its own Redis client
-        redis = await Redis.from_url(REDIS_URL, decode_responses=True)
-        # FIX: remove :logs suffix to match trading_tasks.py
-        stream_key = f"task:{task_id}"
-
         logger.info(f"WebSocket connected: task={task_id}, last_id={last_id}")
 
-        # Send welcome message
         await self._send_welcome(websocket, task_id)
+        queue = await self._subscribe(task_id)
 
         try:
-            # Phase 1: Catch-up on missed messages (if reconnecting)
-            resume_id = "$"
-            if last_id != "0" and last_id != "$":
-                resume_id = await self._send_catchup_messages(
-                    websocket, redis, stream_key, last_id
-                )
-            elif last_id == "0":
-                # Client wants all historical messages
-                resume_id = await self._send_all_messages(websocket, redis, stream_key)
+            since_id = 0
+            if last_id not in ("0", "$", ""):
+                try:
+                    since_id = int(last_id)
+                except ValueError:
+                    since_id = 0
 
-            # Phase 2: Stream real-time messages from where history left off
-            await self._stream_realtime_messages(
-                websocket, redis, stream_key, resume_id
-            )
+            if last_id != "$":
+                since_id = await self._send_catchup(websocket, task_id, since_id)
 
+            while True:
+                try:
+                    event_id_str = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    try:
+                        event_id = int(event_id_str)
+                    except ValueError:
+                        event_id = None
+
+                    if event_id is not None:
+                        async with AsyncSessionLocal() as session:
+                            res = await session.execute(
+                                select(SessionEventORM).where(
+                                    SessionEventORM.id == event_id
+                                )
+                            )
+                            row = res.scalar_one_or_none()
+                            if row and row.id > since_id:
+                                since_id = row.id
+                                await websocket.send_json(
+                                    {
+                                        "id": str(row.id),
+                                        "type": row.event_type,
+                                        "data": row.payload,
+                                    }
+                                )
+                except asyncio.TimeoutError:
+                    # Send heartbeat / check if client still connected
+                    await websocket.send_json({"type": "heartbeat", "data": {}})
         except WebSocketDisconnect:
             logger.info(f"WebSocket disconnected: task={task_id}")
         except Exception as e:
@@ -105,8 +180,43 @@ class WebSocketManager:
             except Exception:
                 pass
         finally:
-            await redis.close()
-            logger.info(f"Redis connection closed for task={task_id}")
+            await self._unsubscribe(task_id, queue)
+
+    async def _send_catchup(
+        self, websocket: WebSocket, task_id: str, since_id: int
+    ) -> int:
+        async with AsyncSessionLocal() as session:
+            if since_id == 0:
+                # Initial connect: fetch the most recent 500 events, then replay chronologically
+                res = await session.execute(
+                    select(SessionEventORM)
+                    .where(SessionEventORM.task_id == task_id)
+                    .order_by(SessionEventORM.id.desc())
+                    .limit(500)
+                )
+                rows = list(reversed(res.scalars().all()))
+            else:
+                res = await session.execute(
+                    select(SessionEventORM)
+                    .where(
+                        SessionEventORM.task_id == task_id,
+                        SessionEventORM.id > since_id,
+                    )
+                    .order_by(SessionEventORM.id.asc())
+                    .limit(500)
+                )
+                rows = res.scalars().all()
+            last_sent = since_id
+            for row in rows:
+                await websocket.send_json(
+                    {
+                        "id": str(row.id),
+                        "type": row.event_type,
+                        "data": row.payload,
+                    }
+                )
+                last_sent = row.id
+            return last_sent
 
     async def _send_welcome(self, websocket: WebSocket, task_id: str):
         """Send welcome message to confirm connection."""
@@ -121,174 +231,7 @@ class WebSocketManager:
             }
             await websocket.send_json(welcome)
         except Exception as e:
-            logger.error(f"Error sending welcome message: {e}")
-
-    async def _send_redis_message(self, websocket: WebSocket, msg_id: str, data: dict):
-        """Helper to parse and send a Redis message to WebSocket"""
-        try:
-            # Parse the inner JSON data if it exists (from trading_tasks.py)
-            payload_data = data
-            if "data_json" in data:
-                try:
-                    payload_data = json.loads(data["data_json"])
-                except json.JSONDecodeError:
-                    logger.warning(f"Failed to parse data_json: {data['data_json']}")
-                    payload_data = data  # Fallback
-
-            await websocket.send_json(
-                {"id": msg_id, "type": data.get("type", "log"), "data": payload_data}
-            )
-        except Exception as e:
-            logger.error(f"Error sending parsed message: {e}")
-
-    async def _send_catchup_messages(
-        self, websocket: WebSocket, redis: Redis, stream_key: str, last_id: str
-    ) -> str:
-        """
-        Send messages client missed during disconnection.
-        Reads from Redis Stream starting after last_id.
-        Returns the last message ID sent (for seamless real-time resume).
-        """
-        logger.info(f"Sending catch-up messages after {last_id} from {stream_key}")
-        cursor = last_id
-        total_sent = 0
-
-        try:
-            while True:
-                messages = await redis.xread(
-                    {stream_key: cursor},
-                    count=200,
-                    block=0,  # Don't block, return immediately
-                )
-
-                if not messages:
-                    break
-
-                stream_name, msg_list = messages[0]
-                if not msg_list:
-                    break
-
-                for msg_id, data in msg_list:
-                    await self._send_redis_message(websocket, msg_id, data)
-                    cursor = msg_id
-
-                total_sent += len(msg_list)
-
-                # If we got fewer than requested, we've reached the end
-                if len(msg_list) < 200:
-                    break
-
-            logger.info(f"Sent {total_sent} catch-up messages")
-
-        except Exception as e:
-            logger.error(f"Error sending catch-up messages: {e}", exc_info=True)
-
-        return cursor
-
-    async def _send_all_messages(
-        self, websocket: WebSocket, redis: Redis, stream_key: str
-    ) -> str:
-        """
-        Send all messages from stream beginning.
-        Used when client connects for first time (last_id="0").
-        Paginates through the entire stream.
-        Returns the last message ID sent (for seamless real-time resume).
-        """
-        logger.info(f"Sending all historical messages from {stream_key}")
-        cursor = "0"
-        total_sent = 0
-
-        try:
-            while True:
-                messages = await redis.xread({stream_key: cursor}, count=200, block=0)
-
-                if not messages:
-                    break
-
-                stream_name, msg_list = messages[0]
-                if not msg_list:
-                    break
-
-                for msg_id, data in msg_list:
-                    await self._send_redis_message(websocket, msg_id, data)
-                    cursor = msg_id
-
-                total_sent += len(msg_list)
-
-                # If we got fewer than requested, we've reached the end
-                if len(msg_list) < 200:
-                    break
-
-            logger.info(f"Sent {total_sent} historical messages")
-
-        except Exception as e:
-            logger.error(f"Error sending historical messages: {e}", exc_info=True)
-
-        return cursor
-
-    async def _stream_realtime_messages(
-        self,
-        websocket: WebSocket,
-        redis: Redis,
-        stream_key: str,
-        resume_from: str = "$",
-    ):
-        """
-        Stream new messages as they arrive in Redis Stream.
-        Uses blocking XREAD to efficiently wait for new messages.
-
-        Args:
-            resume_from: last message ID already sent to the client.
-                         Defaults to "$" (only new messages) when no history was sent.
-        """
-        last_id = resume_from
-        logger.info(f"Starting real-time stream for {stream_key} from {last_id}")
-
-        while True:
-            try:
-                # Block for up to 5 seconds waiting for new messages
-                messages = await redis.xread(
-                    {stream_key: last_id},
-                    count=10,  # Read up to 10 messages at a time
-                    block=5000,  # 5 second timeout
-                )
-
-                if messages:
-                    stream_name, msg_list = messages[0]
-                    # logger.debug(f"Received {len(msg_list)} new messages")
-
-                    for msg_id, data in msg_list:
-                        await self._send_redis_message(websocket, msg_id, data)
-
-                        # Update last_id for next read
-                        last_id = msg_id
-                else:
-                    # No messages received, send heartbeat to keep connection alive
-                    await self._send_heartbeat(websocket)
-
-            except asyncio.CancelledError:
-                logger.info("Stream task cancelled")
-                break
-            except WebSocketDisconnect:
-                logger.info("WebSocket disconnected during streaming")
-                break
-            except Exception as e:
-                logger.error(f"Error in real-time streaming: {e}", exc_info=True)
-                # Wait a bit before retrying
-                await asyncio.sleep(1)
-
-    async def _send_heartbeat(self, websocket: WebSocket):
-        """Send heartbeat to keep connection alive during idle periods."""
-        try:
-            await websocket.send_json(
-                {
-                    "type": "heartbeat",
-                    "data": {"timestamp": asyncio.get_event_loop().time() * 1000},
-                }
-            )
-        except Exception as e:
-            logger.debug(f"Error sending heartbeat: {e}")
+            logger.error(f"Failed to send welcome message: {e}")
 
 
-# Singleton instance
 websocket_manager = WebSocketManager()

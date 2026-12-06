@@ -1,18 +1,33 @@
-from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Query  # , status
-from pydantic import BaseModel
-from typing import Literal, Optional
-
-from ..dependencies import get_current_user_from_token, get_db
-from ..models.user import User
-from ..models.strategy import AccountTypeEnum  # , Strategy, StatusEnum
-from ..models.trading_session import TradingSessionStatus
-from ..utils.asset_classifier import classify_asset_type, is_within_market_hours
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import logging
-from ..tasks.trading_tasks import run_live_strategy, stop_live_strategy
-from ..celery_app import celery_app
-from pymongo.database import Database
-from bson import ObjectId
+from typing import List, Literal, Optional
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..database.client import SyncSessionLocal
+from ..database.orm_models import (
+    CompletedTradeORM,
+    DefaultStrategyORM,
+    PositionLotORM,
+    StrategyORM,
+    StrategyPortfolioORM,
+    TradingSessionORM,
+    UserConfigORM,
+)
+from ..dependencies import get_current_user_from_token, get_db
+from ..models.strategy import AccountTypeEnum
+from ..models.trading_session import TradingSessionStatus
+from ..models.user import User
+from ..models.user_config import ConfigEncryption
+from ..tasks.trading_tasks import run_live_strategy
+from ..utils.asset_classifier import classify_asset_type, is_within_market_hours
+from ..utils.cache_utils import get_cached, set_cached
+from ..utils.portfolio_persistence import PortfolioPersistence
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +78,7 @@ class TradingRequest(BaseModel):
     strategy_id: str
     mode: Literal[AccountTypeEnum.LIVE, AccountTypeEnum.PAPER]
     data_provider: Literal["yahoo", "alpaca", "polygon"]
-    initial_capital: float = 1000.0
+    initial_capital: Optional[float] = None  # None = use full account balance
     extended_hours: bool = False
 
 
@@ -71,28 +86,36 @@ class TradingRequest(BaseModel):
 async def start_trading(
     trading_request: TradingRequest,
     current_user: User = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     """
-    Starts live or paper trading for a given strategy.
-    Crypto strategies launch a continuous Celery task.
-    Stock strategies create a RedBeat cron entry for market-hours scheduling
-    and optionally start an immediate task if the market is currently open.
+    Starts live or paper trading for a given strategy via PostgreSQL + Procrastinate.
+    Crypto strategies launch immediately.
+    Stock strategies are stored with status='scheduled' and triggered during market hours
+    by the Procrastinate periodic dispatcher (and immediately if market is currently open).
     """
     logger.info(f"Received trading start request: {trading_request}")
-    logger.info(f"Current user: {current_user.id} - {current_user.email}")
-
-    user_id = str(current_user.id)
+    uid = uuid.UUID(str(current_user.id))
     strategy_id = trading_request.strategy_id
 
-    # ---- Fetch strategy to determine asset type ----
-    strategy_doc = db.strategy.find_one({"_id": ObjectId(strategy_id)})
-    if not strategy_doc:
-        strategy_doc = db.default_strategies.find_one({"_id": ObjectId(strategy_id)})
-    if not strategy_doc:
-        raise HTTPException(status_code=404, detail="Strategy not found")
+    try:
+        sid = uuid.UUID(strategy_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid strategy_id")
 
-    symbols = strategy_doc.get("config", {}).get("symbols", [])
+    strat_res = await db.execute(select(StrategyORM).where(StrategyORM.id == sid))
+    strat_obj = strat_res.scalar_one_or_none()
+    strategy_config = strat_obj.config if strat_obj else None
+    if not strat_obj:
+        def_res = await db.execute(
+            select(DefaultStrategyORM).where(DefaultStrategyORM.id == sid)
+        )
+        def_obj = def_res.scalar_one_or_none()
+        if not def_obj:
+            raise HTTPException(status_code=404, detail="Strategy not found")
+        strategy_config = def_obj.yaml_config
+
+    symbols = (strategy_config or {}).get("symbols", [])
     try:
         asset_type = classify_asset_type(symbols)
     except ValueError as e:
@@ -100,47 +123,91 @@ async def start_trading(
 
     request_dict = trading_request.model_dump(mode="json")
     user_dict = current_user.model_dump(mode="json")
+    mode_str = trading_request.mode.value
+
+    # Check existing active/pending/stopping session (enforced also by partial unique index)
+    active_res = await db.execute(
+        select(TradingSessionORM).where(
+            TradingSessionORM.user_id == uid,
+            TradingSessionORM.mode == mode_str,
+            TradingSessionORM.status.in_(["pending", "active", "stopping"]),
+        )
+    )
+    existing_session = active_res.scalar_one_or_none()
+    if existing_session:
+        now = datetime.now(tz=timezone.utc)
+        updated_at = existing_session.updated_at
+        if updated_at and updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        if (
+            existing_session.status == TradingSessionStatus.STOPPING
+            and updated_at is not None
+            and (now - updated_at) > timedelta(seconds=15)
+        ):
+            existing_session.status = TradingSessionStatus.STOPPED
+            existing_session.stopped_at = existing_session.stopped_at or now
+            existing_session.updated_at = now
+            await db.commit()
+        elif existing_session.status == TradingSessionStatus.STOPPING:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A {mode_str} strategy is currently stopping. Please wait a few seconds and try again.",
+            )
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A {mode_str} strategy is already active. Stop it before starting another.",
+            )
 
     if asset_type == "crypto":
-        # ---- Crypto: launch continuous task immediately ----
-        task_result = run_live_strategy.delay(
+        task_id = str(uuid.uuid4())
+        session_row = TradingSessionORM(
+            user_id=uid,
+            strategy_id=sid,
+            task_id=task_id,
+            mode=mode_str,
+            asset_type="crypto",
+            extended_hours=trading_request.extended_hours,
+            status="pending",
+            config={**request_dict, "asset_type": "crypto"},
+            strategy_config=strategy_config or {},
+        )
+        db.add(session_row)
+        await db.commit()
+
+        await run_live_strategy.configure(queue=f"{mode_str}_trading").defer_async(
             trading_request=request_dict,
             current_user=user_dict,
+            task_id=task_id,
         )
-        return {"task_id": task_result.id, "asset_type": "crypto"}
+        return {"task_id": task_id, "asset_type": "crypto"}
 
-    # ---- Stock: create RedBeat cron schedule ----
-    from redbeat import RedBeatSchedulerEntry
-    from celery.schedules import crontab
-
-    mode = trading_request.mode
+    # Stock strategy: persist as scheduled; periodic Procrastinate task triggers at market open
+    schedule_name = f"stock:{uid}:{sid}:{mode_str}"
     extended = trading_request.extended_hours
-    schedule_name = f"redbeat:stock:{user_id}:{strategy_id}:{mode}"
+    task_id = str(uuid.uuid4()) if is_within_market_hours(extended=extended) else None
 
-    if extended:
-        cron = crontab(minute="0", hour="4", day_of_week="mon-fri")
-    else:
-        cron = crontab(minute="30", hour="9", day_of_week="mon-fri")
-
-    entry = RedBeatSchedulerEntry(
-        name=schedule_name,
-        task="src.tasks.trading_tasks.run_live_strategy",
-        schedule=cron,
-        kwargs={"trading_request": request_dict, "current_user": user_dict},
-        app=celery_app,
+    session_row = TradingSessionORM(
+        user_id=uid,
+        strategy_id=sid,
+        task_id=task_id,
+        mode=mode_str,
+        asset_type="stock",
+        extended_hours=extended,
+        status="pending" if task_id else "scheduled",
+        config={**request_dict, "asset_type": "stock", "schedule_name": schedule_name},
+        strategy_config=strategy_config or {},
     )
-    entry.save()
-    logger.info(f"Created RedBeat schedule: {schedule_name}")
+    db.add(session_row)
+    await db.commit()
 
-    # If market is open right now, also fire the task immediately
-    task_id = None
-    if is_within_market_hours(extended=extended):
-        task_result = run_live_strategy.delay(
+    if task_id:
+        await run_live_strategy.configure(queue=f"{mode_str}_trading").defer_async(
             trading_request=request_dict,
             current_user=user_dict,
+            task_id=task_id,
         )
-        task_id = task_result.id
-        logger.info(f"Market open — also started immediate task {task_id}")
+        logger.info(f"Market open — started immediate stock task {task_id}")
 
     return {
         "task_id": task_id,
@@ -150,114 +217,146 @@ async def start_trading(
 
 
 class StopTradingRequest(BaseModel):
-    strategy_id: str
-    task_id: Optional[str] = None  # May be None for scheduled stock strategies
+    strategy_id: Optional[str] = None
+    task_id: Optional[str] = None
+    mode: Optional[Literal["paper", "live"]] = None
 
 
 @router.post("/stop")
 async def stop_trading(
     trading_request: StopTradingRequest,
     current_user: User = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     """
-    Stops a running live or paper trading strategy.
-    For stock strategies, also removes the RedBeat schedule entry.
+    Cooperatively stops all matching running, pending, or scheduled trading sessions
+    by setting stop_requested=True in PostgreSQL.
     """
-    logger.info(f"Received trading stop request for task: {trading_request.task_id}")
-
-    user_id = str(current_user.id)
-
-    # Look up the session to find schedule_name (for stock strategies)
-    session_doc = db.trading_sessions.find_one(
-        {
-            "strategy_id": trading_request.strategy_id,
-            "user_id": user_id,
-        }
-    )
-    schedule_name = None
-    if session_doc:
-        schedule_name = (session_doc.get("config") or {}).get("schedule_name")
-
-    # Delete RedBeat entry if it exists
-    if schedule_name:
+    uid = uuid.UUID(str(current_user.id))
+    sid = None
+    if trading_request.strategy_id:
         try:
-            from redbeat import RedBeatSchedulerEntry
+            sid = uuid.UUID(trading_request.strategy_id)
+        except ValueError:
+            sid = None
 
-            entry = RedBeatSchedulerEntry.from_key(schedule_name, app=celery_app)
-            entry.delete()
-            logger.info(f"Deleted RedBeat schedule: {schedule_name}")
-        except Exception as e:
-            logger.warning(f"Could not delete RedBeat entry {schedule_name}: {e}")
+    active_or_stopping = ["active", "pending", "scheduled", "stopping"]
+    sessions_to_stop: List[TradingSessionORM] = []
 
-    # Revoke the running task (if any)
     if trading_request.task_id:
-        stop_live_strategy.delay(task_id=trading_request.task_id)
-
-    # If no task running but session is SCHEDULED, mark it STOPPED directly
-    if not trading_request.task_id and session_doc:
-        db.trading_sessions.update_one(
-            {"strategy_id": trading_request.strategy_id, "user_id": user_id},
-            {
-                "$set": {
-                    "status": TradingSessionStatus.STOPPED,
-                    "stopped_at": datetime.now(tz=timezone.utc),
-                    "updated_at": datetime.now(tz=timezone.utc),
-                }
-            },
+        res = await db.execute(
+            select(TradingSessionORM).where(
+                TradingSessionORM.task_id == trading_request.task_id,
+                TradingSessionORM.user_id == uid,
+                TradingSessionORM.status.in_(active_or_stopping),
+            )
         )
+        sessions_to_stop.extend(res.scalars().all())
 
-    return {"status": "stop_requested", "task_id": trading_request.task_id}
+    if sid is not None:
+        stmt = select(TradingSessionORM).where(
+            TradingSessionORM.strategy_id == sid,
+            TradingSessionORM.user_id == uid,
+            TradingSessionORM.status.in_(active_or_stopping),
+        )
+        if trading_request.mode:
+            stmt = stmt.where(TradingSessionORM.mode == trading_request.mode)
+        res = await db.execute(stmt)
+        seen_ids = {s.session_id for s in sessions_to_stop}
+        for s in res.scalars().all():
+            if s.session_id not in seen_ids:
+                sessions_to_stop.append(s)
+                seen_ids.add(s.session_id)
 
+    if not sessions_to_stop and trading_request.mode:
+        res = await db.execute(
+            select(TradingSessionORM).where(
+                TradingSessionORM.user_id == uid,
+                TradingSessionORM.mode == trading_request.mode,
+                TradingSessionORM.status.in_(active_or_stopping),
+            )
+        )
+        sessions_to_stop.extend(res.scalars().all())
 
-# ==================== SESSION ENDPOINTS ====================
+    now = datetime.now(tz=timezone.utc)
+    stopped_count = 0
+    for session_obj in sessions_to_stop:
+        session_obj.stop_requested = True
+        # If the session isn't actively executing a live task (or its heartbeat is stale),
+        # mark it STOPPED immediately so it cannot linger or block future deployments.
+        last_beat = session_obj.heartbeat_at or session_obj.updated_at or session_obj.started_at
+        if last_beat and last_beat.tzinfo is None:
+            last_beat = last_beat.replace(tzinfo=timezone.utc)
+        is_stale_worker = last_beat is not None and (now - last_beat) > timedelta(minutes=3)
+
+        if (
+            session_obj.status
+            in (
+                TradingSessionStatus.SCHEDULED,
+                TradingSessionStatus.PENDING,
+                TradingSessionStatus.STOPPING,
+            )
+            or not session_obj.task_id
+            or is_stale_worker
+        ):
+            session_obj.status = TradingSessionStatus.STOPPED
+            session_obj.stopped_at = session_obj.stopped_at or now
+        else:
+            session_obj.status = TradingSessionStatus.STOPPING
+        session_obj.updated_at = now
+        stopped_count += 1
+
+    if stopped_count > 0:
+        await db.commit()
+
+    return {
+        "status": "stop_requested",
+        "task_id": trading_request.task_id,
+        "stopped_sessions": stopped_count,
+    }
 
 
 @router.get("/active")
 async def get_active_sessions(
     current_user: User = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Returns all active trading sessions for the authenticated user.
-    Called by the frontend on login to restore deployment state.
-    """
+    """Returns all active/pending/scheduled trading sessions for the authenticated user."""
     try:
-        user_id = str(current_user.id)
-        active_statuses = [
-            TradingSessionStatus.ACTIVE,
-            TradingSessionStatus.PENDING,
-            TradingSessionStatus.SCHEDULED,
-        ]
-        sessions = list(
-            db.trading_sessions.find(
-                {"user_id": user_id, "status": {"$in": active_statuses}},
-                {"_id": 0},  # Exclude MongoDB _id
+        uid = uuid.UUID(str(current_user.id))
+        active_statuses = ["active", "pending", "scheduled"]
+        res = await db.execute(
+            select(TradingSessionORM).where(
+                TradingSessionORM.user_id == uid,
+                TradingSessionORM.status.in_(active_statuses),
             )
         )
-
-        # Convert datetime objects for JSON serialization
-        for session in sessions:
-            for key in (
-                "created_at",
-                "started_at",
-                "stopped_at",
-                "last_iteration_at",
-                "updated_at",
-            ):
-                if session.get(key) and hasattr(session[key], "isoformat"):
-                    session[key] = session[key].isoformat()
-
-            # Staleness check: if last_iteration_at is too old relative to timeframe, mark stale
-            # SCHEDULED sessions are healthy — just waiting for next market open
-            if session.get("status") == TradingSessionStatus.SCHEDULED:
-                session["health"] = "scheduled"
+        sessions = []
+        for s in res.scalars().all():
+            sess_dict = {
+                "session_id": str(s.session_id),
+                "strategy_id": str(s.strategy_id),
+                "user_id": str(s.user_id),
+                "task_id": s.task_id,
+                "mode": s.mode,
+                "asset_type": s.asset_type,
+                "status": s.status,
+                "config": s.config,
+                "iteration_count": s.iteration_count,
+                "started_at": s.started_at.isoformat() if s.started_at else None,
+                "last_iteration_at": s.last_iteration_at.isoformat()
+                if s.last_iteration_at
+                else None,
+                "created_at": s.created_at.isoformat(),
+                "updated_at": s.updated_at.isoformat(),
+            }
+            if s.status == "scheduled":
+                sess_dict["health"] = "scheduled"
             else:
-                session["health"] = _compute_session_health(session)
+                sess_dict["health"] = _compute_session_health(sess_dict)
+            sessions.append(sess_dict)
 
-        logger.info(f"Found {len(sessions)} active sessions for user {user_id}")
         return {"active_sessions": sessions}
-
     except Exception as e:
         logger.error(f"Error fetching active sessions: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -268,64 +367,427 @@ async def get_session_details(
     strategy_id: str,
     mode: Optional[str] = Query(None, description="Trading mode: 'paper' or 'live'"),
     current_user: User = Depends(get_current_user_from_token),
-    db: Database = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Returns the trading session details for a specific strategy, including
-    the saved portfolio state for resumption. Scoped to the authenticated user.
-    """
+    """Returns the trading session details and saved portfolio state."""
     try:
-        user_id = str(current_user.id)
-        query = {"strategy_id": strategy_id, "user_id": user_id}
-        if mode:
-            query["config.mode"] = mode
-
-        # Get the most recent session
-        session = db.trading_sessions.find_one(
-            query,
-            {"_id": 0},
-            sort=[("created_at", -1)],
+        uid = uuid.UUID(str(current_user.id))
+        sid = uuid.UUID(strategy_id)
+        stmt = select(TradingSessionORM).where(
+            TradingSessionORM.strategy_id == sid,
+            TradingSessionORM.user_id == uid,
         )
+        if mode:
+            stmt = stmt.where(TradingSessionORM.mode == mode)
+        stmt = stmt.order_by(TradingSessionORM.created_at.desc())
 
-        if not session:
+        res = await db.execute(stmt)
+        s = res.scalars().first()
+        if not s:
             raise HTTPException(
                 status_code=404, detail="No session found for this strategy"
             )
 
-        # Convert datetime objects
-        for key in (
-            "created_at",
-            "started_at",
-            "stopped_at",
-            "last_iteration_at",
-            "updated_at",
-        ):
-            if session.get(key) and hasattr(session[key], "isoformat"):
-                session[key] = session[key].isoformat()
+        session_dict = {
+            "session_id": str(s.session_id),
+            "strategy_id": str(s.strategy_id),
+            "user_id": str(s.user_id),
+            "task_id": s.task_id,
+            "mode": s.mode,
+            "status": s.status,
+            "config": s.config,
+            "iteration_count": s.iteration_count,
+            "started_at": s.started_at.isoformat() if s.started_at else None,
+            "stopped_at": s.stopped_at.isoformat() if s.stopped_at else None,
+            "last_iteration_at": s.last_iteration_at.isoformat()
+            if s.last_iteration_at
+            else None,
+            "created_at": s.created_at.isoformat(),
+            "updated_at": s.updated_at.isoformat(),
+        }
 
-        # Determine mode from session config if not provided in query
-        effective_mode = mode or (session.get("config") or {}).get("mode")
-
-        # Also load the portfolio state if available (scoped by mode)
-        portfolio_query = {"strategy_id": strategy_id, "user_id": user_id}
-        if effective_mode:
-            portfolio_query["mode"] = effective_mode
-        portfolio = db.strategy_portfolios.find_one(
-            portfolio_query,
-            {"_id": 0},
+        effective_mode = mode or s.mode
+        p_res = await db.execute(
+            select(StrategyPortfolioORM).where(
+                StrategyPortfolioORM.strategy_id == sid,
+                StrategyPortfolioORM.user_id == uid,
+                StrategyPortfolioORM.mode == effective_mode,
+            )
         )
-
-        if portfolio:
-            # Clean up any non-serializable fields
-            for key in list(portfolio.keys()):
-                if hasattr(portfolio.get(key), "isoformat"):
-                    portfolio[key] = portfolio[key].isoformat()
-            session["portfolio"] = portfolio
-
-        return session
-
+        p = p_res.scalar_one_or_none()
+        if p:
+            session_dict["portfolio"] = p.portfolio_data or {
+                "portfolio_id": str(p.portfolio_id),
+                "strategy_id": str(p.strategy_id),
+                "user_id": str(p.user_id),
+                "strategy_name": p.strategy_name,
+                "initial_capital": float(p.initial_capital),
+                "current_cash": float(p.current_cash),
+                "performance": p.performance,
+                "updated_at": p.updated_at.isoformat(),
+            }
+        return session_dict
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error fetching session details: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== POSITIONS ENDPOINTS ====================
+
+
+def _serialize_lot(doc: dict) -> dict:
+    """Clean up a position_lots doc for JSON response."""
+    doc.pop("_id", None)
+    for key in ("entry_time", "created_at", "closed_at"):
+        if doc.get(key) and hasattr(doc[key], "isoformat"):
+            doc[key] = doc[key].isoformat()
+    return doc
+
+
+@router.get("/dashboard")
+async def get_dashboard_data(
+    mode: str = Query("paper", description="Trading mode: 'paper' or 'live'"),
+    current_user: User = Depends(get_current_user_from_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns bot-tracked completed trades from PostgreSQL + Alpaca account/history."""
+    uid = uuid.UUID(str(current_user.id))
+    user_id = str(uid)
+
+    t_res = await db.execute(
+        select(CompletedTradeORM)
+        .where(CompletedTradeORM.user_id == uid, CompletedTradeORM.mode == mode)
+        .order_by(CompletedTradeORM.exit_time.desc())
+        .limit(500)
+    )
+    trades = [
+        {
+            "trade_id": str(t.trade_id),
+            "lot_id": str(t.lot_id) if t.lot_id else None,
+            "strategy_id": str(t.strategy_id),
+            "user_id": str(t.user_id),
+            "mode": t.mode,
+            "symbol": t.symbol,
+            "trade_type": t.trade_type,
+            "quantity": float(t.quantity),
+            "entry_price": float(t.entry_price),
+            "exit_price": float(t.exit_price),
+            "realized_pnl": float(t.realized_pnl),
+            "realized_pnl_pct": t.realized_pnl_pct,
+            "entry_reason": t.entry_reason,
+            "exit_reason": t.exit_reason,
+            "entry_time": t.entry_time.isoformat(),
+            "exit_time": t.exit_time.isoformat(),
+            "created_at": t.created_at.isoformat(),
+        }
+        for t in t_res.scalars().all()
+    ]
+
+    alpaca_cache_key = f"cache:dashboard:alpaca:{user_id}:{mode}"
+    alpaca_data = await get_cached(alpaca_cache_key)
+
+    if alpaca_data is None:
+        try:
+            import requests as _requests
+            from ..services.trading.alpaca_client import AlpacaTradingClient
+
+            cfg_res = await db.execute(
+                select(UserConfigORM).where(UserConfigORM.user_id == uid)
+            )
+            cfg = cfg_res.scalar_one_or_none()
+            if cfg:
+                if mode == "paper":
+                    api_key = cfg.alpaca_paper_api_key
+                    secret_key = ConfigEncryption.decrypt_value(cfg.alpaca_paper_secret_key)
+                    is_paper = True
+                else:
+                    api_key = cfg.alpaca_live_api_key
+                    secret_key = ConfigEncryption.decrypt_value(cfg.alpaca_live_secret_key)
+                    is_paper = False
+
+                if api_key and secret_key:
+                    alpaca = AlpacaTradingClient(
+                        api_key=api_key, secret_key=secret_key, paper=is_paper
+                    )
+                    account = alpaca.get_account()
+                    ph_resp = _requests.get(
+                        f"{alpaca.base_url}/v2/account/portfolio/history",
+                        headers=alpaca.headers,
+                    )
+                    portfolio_history = ph_resp.json() if ph_resp.ok else {}
+                    alpaca_data = {"account": account, "portfolio_history": portfolio_history}
+                    await set_cached(alpaca_cache_key, alpaca_data, ttl=60)
+                else:
+                    alpaca_data = {}
+            else:
+                alpaca_data = {}
+        except Exception as alpaca_err:
+            logger.warning(f"Could not fetch Alpaca data for dashboard: {alpaca_err}")
+            alpaca_data = {}
+
+    return {
+        "trades": trades,
+        "account": alpaca_data.get("account", {}),
+        "portfolio_history": alpaca_data.get("portfolio_history", {}),
+        "mode": mode,
+    }
+
+
+@router.get("/positions")
+async def get_open_positions(
+    mode: str = Query("paper", description="Trading mode: 'paper' or 'live'"),
+    current_user: User = Depends(get_current_user_from_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns all open position lots enriched with live Alpaca position data."""
+    uid = uuid.UUID(str(current_user.id))
+
+    lots_res = await db.execute(
+        select(PositionLotORM).where(
+            PositionLotORM.user_id == uid,
+            PositionLotORM.mode == mode,
+            PositionLotORM.status == "open",
+        )
+    )
+    lots = list(lots_res.scalars().all())
+    if not lots:
+        return {"positions": []}
+
+    strategy_ids = list({lot.strategy_id for lot in lots})
+    session_map: dict = {}
+    for sid in strategy_ids:
+        s_res = await db.execute(
+            select(TradingSessionORM)
+            .where(TradingSessionORM.strategy_id == sid, TradingSessionORM.user_id == uid)
+            .order_by(TradingSessionORM.created_at.desc())
+        )
+        sess = s_res.scalars().first()
+        if sess:
+            session_map[str(sid)] = sess
+
+    alpaca_pos_map: dict = {}
+    try:
+        cfg_res = await db.execute(
+            select(UserConfigORM).where(UserConfigORM.user_id == uid)
+        )
+        cfg = cfg_res.scalar_one_or_none()
+        if cfg:
+            if mode == "paper":
+                api_key = cfg.alpaca_paper_api_key
+                secret_key = ConfigEncryption.decrypt_value(cfg.alpaca_paper_secret_key)
+                is_paper = True
+            else:
+                api_key = cfg.alpaca_live_api_key
+                secret_key = ConfigEncryption.decrypt_value(cfg.alpaca_live_secret_key)
+                is_paper = False
+
+            if api_key and secret_key:
+                from ..services.trading.alpaca_client import AlpacaTradingClient
+
+                alpaca = AlpacaTradingClient(
+                    api_key=api_key, secret_key=secret_key, paper=is_paper
+                )
+                for ap in alpaca.get_positions():
+                    ap_sym = ap.get("symbol", "")
+                    alpaca_pos_map[ap_sym] = ap
+                    for suffix in ("USD", "USDT", "USDC"):
+                        if ap_sym.upper().endswith(suffix) and len(ap_sym) > len(suffix):
+                            alpaca_pos_map[ap_sym[: -len(suffix)]] = ap
+                            break
+    except Exception as price_err:
+        logger.warning(f"Could not fetch live positions from Alpaca: {price_err}")
+
+    enriched: List[dict] = []
+    for lot_obj in lots:
+        sid_str = str(lot_obj.strategy_id)
+        sess = session_map.get(sid_str)
+        sym = lot_obj.symbol
+        ap = alpaca_pos_map.get(sym) or alpaca_pos_map.get(sym + "USD")
+        if not ap:
+            continue
+
+        enriched.append(
+            {
+                "lot_id": str(lot_obj.lot_id),
+                "strategy_id": sid_str,
+                "user_id": str(lot_obj.user_id),
+                "mode": lot_obj.mode,
+                "symbol": sym,
+                "quantity": float(ap.get("qty") or lot_obj.quantity),
+                "entry_price": float(lot_obj.entry_price),
+                "cost_basis": float(lot_obj.cost_basis),
+                "entry_time": lot_obj.entry_time.isoformat(),
+                "strategy_name": (sess.config or {}).get("strategy_name", "Unknown Strategy")
+                if sess
+                else "Unknown Strategy",
+                "asset_type": (sess.asset_type or "stock") if sess else "stock",
+                "current_price": float(ap.get("current_price") or 0) or None,
+                "unrealized_pnl": float(ap.get("unrealized_pl") or 0),
+                "unrealized_pnl_pct": float(ap.get("unrealized_plpc") or 0) * 100,
+                "qty_source": "alpaca",
+            }
+        )
+
+    return {"positions": enriched}
+
+
+class LiquidateRequest(BaseModel):
+    symbol: str
+    strategy_id: str
+    mode: Literal["paper", "live"] = "paper"
+
+
+@router.post("/positions/liquidate")
+async def liquidate_position(
+    request: LiquidateRequest,
+    current_user: User = Depends(get_current_user_from_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """Manually liquidates an open position at the current market price."""
+    uid = uuid.UUID(str(current_user.id))
+    sid = uuid.UUID(request.strategy_id)
+    symbol = request.symbol.upper().strip()
+
+    lot_res = await db.execute(
+        select(PositionLotORM).where(
+            PositionLotORM.symbol == symbol,
+            PositionLotORM.strategy_id == sid,
+            PositionLotORM.user_id == uid,
+            PositionLotORM.mode == request.mode,
+            PositionLotORM.status == "open",
+        )
+    )
+    existing_lot = lot_res.scalars().first()
+    if not existing_lot:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No open position found for {symbol} in this strategy/mode.",
+        )
+
+    s_res = await db.execute(
+        select(TradingSessionORM)
+        .where(TradingSessionORM.strategy_id == sid, TradingSessionORM.user_id == uid)
+        .order_by(TradingSessionORM.created_at.desc())
+    )
+    session_obj = s_res.scalars().first()
+    asset_type = (session_obj.asset_type or "stock") if session_obj else "stock"
+
+    if asset_type == "stock" and not is_within_market_hours(extended=False):
+        raise HTTPException(
+            status_code=400,
+            detail="US stock markets are currently closed. Liquidation is only available during regular market hours (9:30 AM – 4:00 PM ET, Mon–Fri).",
+        )
+
+    cfg_res = await db.execute(select(UserConfigORM).where(UserConfigORM.user_id == uid))
+    cfg = cfg_res.scalar_one_or_none()
+    if not cfg:
+        raise HTTPException(status_code=400, detail="Alpaca API credentials are not configured.")
+
+    if request.mode == "paper":
+        api_key = cfg.alpaca_paper_api_key
+        secret_key = ConfigEncryption.decrypt_value(cfg.alpaca_paper_secret_key)
+        is_paper = True
+    else:
+        api_key = cfg.alpaca_live_api_key
+        secret_key = ConfigEncryption.decrypt_value(cfg.alpaca_live_secret_key)
+        is_paper = False
+
+    if not api_key or not secret_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Alpaca API credentials are not configured for this account mode.",
+        )
+
+    from ..services.trading.alpaca_client import AlpacaTradingClient
+    from ..models.portfolio_models import StrategyPortfolio
+
+    alpaca = AlpacaTradingClient(api_key=api_key, secret_key=secret_key, paper=is_paper)
+    order_symbol = f"{symbol}/USD" if asset_type == "crypto" else symbol
+
+    try:
+        order = alpaca.close_position(order_symbol)
+    except Exception as alpaca_err:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to submit liquidation order to Alpaca: {str(alpaca_err)}",
+        )
+
+    order_id = order.get("id")
+    if order_id:
+        try:
+            order = alpaca.wait_for_order_fill(order_id, timeout=45)
+        except Exception:
+            pass
+
+    fill_status = order.get("status", "unknown")
+    if fill_status not in ("filled", "partially_filled"):
+        raise HTTPException(
+            status_code=502,
+            detail=f"Liquidation order did not fill (status: {fill_status}). Please try again.",
+        )
+
+    fill_price = float(order.get("filled_avg_price") or order.get("limit_price") or 0)
+    fill_qty = float(order.get("filled_qty") or existing_lot.quantity)
+
+    p_res = await db.execute(
+        select(StrategyPortfolioORM).where(
+            StrategyPortfolioORM.strategy_id == sid,
+            StrategyPortfolioORM.user_id == uid,
+            StrategyPortfolioORM.mode == request.mode,
+        )
+    )
+    portfolio_row = p_res.scalar_one_or_none()
+    now = datetime.now(tz=timezone.utc)
+    total_pnl = 0.0
+
+    if portfolio_row and portfolio_row.portfolio_data:
+        try:
+            portfolio = StrategyPortfolio(**portfolio_row.portfolio_data)
+            completed_trades = portfolio.process_sell(
+                symbol=symbol,
+                quantity=Decimal(str(fill_qty)),
+                exit_price=Decimal(str(fill_price)),
+                exit_time=now,
+                reason="Manual liquidation",
+            )
+            total_pnl = float(sum(t.realized_pnl for t in completed_trades))
+            with SyncSessionLocal() as sync_db:
+                persistence = PortfolioPersistence(
+                    db=sync_db,
+                    stream_publisher=None,
+                    strategy_id=request.strategy_id,
+                    user_id=str(uid),
+                    mode=request.mode,
+                )
+                for trade in completed_trades:
+                    persistence.save_completed_trade(trade)
+                persistence.sync_portfolio_to_db(portfolio)
+        except Exception as persist_err:
+            logger.error(f"Portfolio persistence error after liquidation of {symbol}: {persist_err}")
+    else:
+        entry_price = float(existing_lot.entry_price)
+        quantity = float(existing_lot.quantity or fill_qty)
+        total_pnl = (fill_price - entry_price) * quantity
+        await db.execute(
+            update(PositionLotORM)
+            .where(
+                PositionLotORM.symbol == symbol,
+                PositionLotORM.strategy_id == sid,
+                PositionLotORM.user_id == uid,
+                PositionLotORM.mode == request.mode,
+                PositionLotORM.status == "open",
+            )
+            .values(status="closed", closed_at=now, exit_price=Decimal(str(fill_price)))
+        )
+        await db.commit()
+
+    return {
+        "success": True,
+        "symbol": symbol,
+        "fill_price": fill_price,
+        "fill_qty": fill_qty,
+        "pnl": total_pnl,
+        "status": fill_status,
+    }

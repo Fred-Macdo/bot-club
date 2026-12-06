@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Box,
   Container,
@@ -11,8 +11,10 @@ import {
   CircularProgress,
 } from '@mui/material';
 import { useAlpaca } from '../../context/AlpacaContext';
+import { useAuth } from '../router/AuthContext';
 import GettingStarted from '../docs/GettingStarted';
 import Watchlist from './Watchlist';
+import { tradingApi } from '../../api/Client';
 
 // Import all the new subcomponents
 import AccountPerformanceChart from './subcomponents/AccountPerformanceChart';
@@ -22,14 +24,32 @@ import DeployedStrategies from './subcomponents/DeployedStrategies';
 import PortfolioSnapshot from './subcomponents/PortfolioSnapshot';
 import KeyRiskMetrics from './subcomponents/KeyRiskMetrics';
 import RecentActivityTable from './subcomponents/RecentActivityTable';
+import CurrentPositionsCard from './subcomponents/CurrentPositionsCard';
+
+// Simple client-side check: Mon-Fri 09:30–16:00 America/New_York
+const checkMarketHours = () => {
+  const now = new Date();
+  const etOptions = { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric', weekday: 'short', hour12: false };
+  const parts = new Intl.DateTimeFormat('en-US', etOptions).formatToParts(now);
+  const get = (type) => parts.find((p) => p.type === type)?.value;
+  const dayStr = get('weekday'); // 'Mon', 'Tue', ...
+  const hour = parseInt(get('hour'), 10);
+  const minute = parseInt(get('minute'), 10);
+  const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+  if (!weekdays.includes(dayStr)) return false;
+  const totalMinutes = hour * 60 + minute;
+  return totalMinutes >= 9 * 60 + 30 && totalMinutes < 16 * 60;
+};
 
 const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes in milliseconds
 const CACHE_KEY_PREFIX = 'dashboard_cache_';
 
 const EquityCurveDashboard = () => {
+  // NOTE: getCacheKey is defined inside the component so it can close over `user`.
   const theme = useTheme();
 
   // Get config from the new context
+  const { user } = useAuth();
   const { 
     paperConfig, 
     liveConfig, 
@@ -52,12 +72,17 @@ const EquityCurveDashboard = () => {
   const [dataError, setDataError] = useState(null);
   const [isUsingCache, setIsUsingCache] = useState(false);
 
+  // Positions state
+  const [positions, setPositions] = useState([]);
+  const [positionsLoading, setPositionsLoading] = useState(false);
+  const [isWithinMarketHours, setIsWithinMarketHours] = useState(checkMarketHours());
+
   // Sorting states
   const [orderBy, setOrderBy] = useState('entryDate');
   const [order, setOrder] = useState('desc');
 
-  // Cache helper functions
-  const getCacheKey = (mode) => `${CACHE_KEY_PREFIX}${mode}`;
+  // Cache helper functions — keyed by user ID to prevent cross-user data leakage
+  const getCacheKey = (mode) => `${CACHE_KEY_PREFIX}${user?.id || user?._id || 'anon'}_${mode}`;
 
   const getCachedData = (mode) => {
     try {
@@ -108,6 +133,31 @@ const EquityCurveDashboard = () => {
     setOrderBy(property);
   };
 
+  // Fetch open positions
+  const fetchPositions = useCallback(async () => {
+    if (configLoading || !isAlpacaConfigured) return;
+    setPositionsLoading(true);
+    try {
+      const mode = isPaperMode ? 'paper' : 'live';
+      const data = await tradingApi.getPositions(mode);
+      setPositions(data?.positions || []);
+    } catch (err) {
+      console.error('Failed to fetch positions:', err);
+      setPositions([]);
+    } finally {
+      setPositionsLoading(false);
+    }
+  }, [isPaperMode, isAlpacaConfigured, configLoading]);
+
+  // Liquidate a position and refresh
+  const handleLiquidate = useCallback(async (symbol, strategyId) => {
+    const mode = isPaperMode ? 'paper' : 'live';
+    const result = await tradingApi.liquidatePosition(symbol, strategyId, mode);
+    // Refresh positions after liquidation
+    await fetchPositions();
+    return result;
+  }, [isPaperMode, fetchPositions]);
+
   // Set initial paper/live mode once config is loaded
   useEffect(() => {
     if (!configLoading && isAlpacaConfigured) {
@@ -116,18 +166,29 @@ const EquityCurveDashboard = () => {
     }
   }, [configLoading, isAlpacaConfigured, liveConfig]);
 
-  // Fetch data from Alpaca when mode or config changes
+  // Fetch positions on mount and when mode changes
+  useEffect(() => {
+    fetchPositions();
+  }, [fetchPositions]);
+
+  // Refresh market-hours flag every minute
+  useEffect(() => {
+    const id = setInterval(() => setIsWithinMarketHours(checkMarketHours()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Fetch data from backend (MongoDB trades + Alpaca account) when mode or config changes
   useEffect(() => {
     if (configLoading || !isAlpacaConfigured) return;
 
-    const fetchAlpacaData = async () => {
+    const mode = isPaperMode ? 'paper' : 'live';
+
+    const fetchDashboardData = async () => {
       setDataLoading(true);
       setDataError(null);
       setIsUsingCache(false);
 
       const config = isPaperMode ? paperConfig : liveConfig;
-      const mode = isPaperMode ? 'paper' : 'live';
-
       if (!config) {
         setDataError(`The selected account (${isPaperMode ? 'Paper' : 'Live'}) is not configured.`);
         setDataLoading(false);
@@ -139,49 +200,35 @@ const EquityCurveDashboard = () => {
       if (cachedData) {
         console.log('Using cached dashboard data');
         setIsUsingCache(true);
-        processAlpacaData(cachedData);
+        processDashboardData(cachedData);
         setDataLoading(false);
-        
-        // Optionally, fetch fresh data in the background
-        fetchFreshData(config, mode, true);
+
+        // Refresh in background — reads MongoDB trades + fresh Alpaca account data.
+        // Safe to fully process: trades come from MongoDB so no activity is wiped.
+        fetchFreshData(mode, true);
         return;
       }
 
-      // No cache, fetch fresh data
-      await fetchFreshData(config, mode, false);
+      // No cache — fetch fresh data
+      await fetchFreshData(mode, false);
     };
 
-    const fetchFreshData = async (config, mode, isBackgroundUpdate = false) => {
-      const headers = {
-        'APCA-API-KEY-ID': config.key,
-        'APCA-API-SECRET-KEY': config.secret,
-      };
-
+    const fetchFreshData = async (mode, isBackgroundUpdate = false) => {
       try {
-        const [account, portfolioHistory, activities] = await Promise.all([
-          fetch(`${config.endpoint}/account`, { headers }).then(res => res.json()),
-          fetch(`${config.endpoint}/account/portfolio/history`, { headers }).then(res => res.json()),
-          fetch(`${config.endpoint}/account/activities`, { headers }).then(res => res.json())
-        ]);
-        
-        if (account.code || portfolioHistory.code || (Array.isArray(activities) && activities.code)) {
-            throw new Error(account.message || portfolioHistory.message || activities.message || 'Invalid API key or secret.');
-        }
+        const data = await tradingApi.getDashboardData(mode);
 
-        const freshData = { account, portfolioHistory, activities };
-        
         // Cache the fresh data
-        setCachedData(mode, freshData);
-        
-        // Process and display the data
-        processAlpacaData(freshData);
-        
+        setCachedData(mode, data);
+
+        // Fully process: bot trades from MongoDB ensure no activity is lost
+        processDashboardData(data);
+
         if (isBackgroundUpdate) {
           console.log('Dashboard data refreshed in background');
         }
       } catch (err) {
         if (!isBackgroundUpdate) {
-          setDataError(`Failed to load data from Alpaca: ${err.message}`);
+          setDataError(`Failed to load dashboard data: ${err.message}`);
         } else {
           console.error('Background refresh failed:', err);
         }
@@ -192,18 +239,25 @@ const EquityCurveDashboard = () => {
       }
     };
 
-    const processAlpacaData = ({ account, portfolioHistory, activities }) => {
+    // Processes the response from GET /api/trading/dashboard.
+    // account + portfolio_history come from Alpaca (hydration layer).
+    // trades come from MongoDB completed_trades (source of truth for bot activity).
+    const processDashboardData = ({ account, portfolio_history, trades }) => {
+      const portfolioHistory = portfolio_history;
+
       if (portfolioHistory && portfolioHistory.timestamp) {
         const equityData = portfolioHistory.timestamp.map((ts, index) => ({
           date: new Date(ts * 1000),
           value: portfolioHistory.equity[index],
         }));
         setAccountEquityData(equityData);
-        
+
         const initialCapital = portfolioHistory.equity[0];
-        const finalEquity = parseFloat(account.equity);
-        const totalReturn = ((finalEquity - initialCapital) / initialCapital) * 100;
-        
+        const finalEquity = parseFloat(account.equity || 0);
+        const totalReturn = initialCapital > 0
+          ? ((finalEquity - initialCapital) / initialCapital) * 100
+          : 0;
+
         let peak = initialCapital;
         let maxDrawdown = 0;
         portfolioHistory.equity.forEach(value => {
@@ -212,38 +266,39 @@ const EquityCurveDashboard = () => {
           if (drawdown > maxDrawdown) maxDrawdown = drawdown;
         });
 
-        const tradeActivities = activities.filter(a => a.activity_type === 'FILL');
-        const winningTrades = tradeActivities.filter(t => parseFloat(t.net_amount) > 0).length;
+        const botTrades = Array.isArray(trades) ? trades : [];
+        const winningTrades = botTrades.filter(t => parseFloat(t.realized_pnl || 0) > 0).length;
 
         setDashboardStats({
           initialCapital,
           finalEquity,
           totalReturn,
-          totalTrades: tradeActivities.length,
+          totalTrades: botTrades.length,
           winningTrades,
-          losingTrades: tradeActivities.length - winningTrades,
-          winRate: tradeActivities.length > 0 ? (winningTrades / tradeActivities.length) * 100 : 0,
-          maxDrawdown: maxDrawdown,
+          losingTrades: botTrades.length - winningTrades,
+          winRate: botTrades.length > 0 ? (winningTrades / botTrades.length) * 100 : 0,
+          maxDrawdown,
           sharpeRatio: 'N/A',
           profitFactor: 'N/A',
         });
       }
-      
-      if (Array.isArray(activities)) {
-          const trades = activities.filter(a => a.activity_type === 'FILL').map(trade => ({
-            id: trade.id,
-            symbol: trade.symbol,
-            side: trade.side,
-            entryDate: new Date(trade.transaction_time),
-            entryPrice: parseFloat(trade.price),
-            shares: parseFloat(trade.qty),
-            pnl: parseFloat(trade.net_amount)
-          }));
-          setDashboardTrades(trades);
+
+      // Map MongoDB completed_trades fields to the shape RecentActivityTable expects
+      if (Array.isArray(trades)) {
+        const mappedTrades = trades.map(trade => ({
+          id: trade.trade_id || trade.id,
+          symbol: trade.symbol,
+          side: 'sell',
+          entryDate: new Date(trade.exit_time || trade.entry_time),
+          entryPrice: parseFloat(trade.entry_price || 0),
+          shares: parseFloat(trade.quantity || 0),
+          pnl: parseFloat(trade.realized_pnl || 0),
+        }));
+        setDashboardTrades(mappedTrades);
       }
     };
 
-    fetchAlpacaData();
+    fetchDashboardData();
   }, [isPaperMode, isAlpacaConfigured, paperConfig, liveConfig, configLoading]);
   
   // Update plot when data changes
@@ -375,6 +430,16 @@ const EquityCurveDashboard = () => {
           <DeployedStrategies isPaperMode={isPaperMode} />
           <PortfolioSnapshot stats={dashboardStats} />
           <KeyRiskMetrics stats={dashboardStats} />
+        </Grid>
+
+        {/* Current Positions row */}
+        <Grid item xs={12}>
+          <CurrentPositionsCard
+            positions={positions}
+            loading={positionsLoading}
+            onLiquidate={handleLiquidate}
+            isWithinMarketHours={isWithinMarketHours}
+          />
         </Grid>
 
         {/* Bottom Row - Recent Activity and Watchlist */}

@@ -1,0 +1,9 @@
+# terraform.tfvars.example
+# Copy to terraform.tfvars and fill in your values.
+# terraform.tfvars is gitignored — never commit it.
+
+aws_region       = "us-east-1"
+instance_type    = "t3.medium"
+key_name         = "your-ec2-key-pair-name"
+allowed_ssh_cidr = "YOUR_IP/32"   # e.g. "203.0.113.10/32"
+environment      = "production"
