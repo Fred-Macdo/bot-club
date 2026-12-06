@@ -130,7 +130,7 @@ jobs:
 
       - name: Health check – frontend
         run: |
-          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "${{ secrets.STAGING_URL }}:3000")
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "${{ secrets.STAGING_URL }}")
           if [ "$STATUS" != "200" ]; then
             echo "::error::Frontend returned HTTP $STATUS"
             exit 1

@@ -35,12 +35,16 @@ jobs:
             backend:
               - 'backend/**'
               - 'docker-compose.yml'
+              - 'docker-compose.prod.yml'
             frontend:
               - 'frontend/**'
               - 'docker-compose.yml'
+              - 'docker-compose.prod.yml'
             docker:
               - '**/Dockerfile'
+              - '**/Dockerfile.prod'
               - 'docker-compose.yml'
+              - 'docker-compose.prod.yml'
 
   # ── Backend: lint + test ─────────────────────────────────
   backend:
@@ -52,19 +56,15 @@ jobs:
         working-directory: backend
 
     services:
-      mongo:
-        image: mongo:6.0
-        ports: [27017:27017]
+      postgres:
+        image: postgres:16-alpine
+        ports: [5432:5432]
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bot_club_test_db
         options: >-
-          --health-cmd "mongosh --eval 'db.runCommand({ping:1})'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      redis:
-        image: redis:7-alpine
-        ports: [6379:6379]
-        options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "pg_isready -U postgres -d bot_club_test_db"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -93,9 +93,8 @@ jobs:
 
       - name: Run tests
         env:
-          MONGO_URL: mongodb://localhost:27017/
-          MONGO_DB_NAME: bot_club_test_db
-          REDIS_URL: redis://localhost:6379/0
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/bot_club_test_db
+          JWT_SECRET_KEY: test-ci-jwt-secret-key-do-not-use-in-prod
           CONFIG_ENCRYPTION_KEY: test-ci-key-do-not-use-in-prod-1234
         run: pytest -x -q --tb=short 2>/dev/null || echo "No tests collected (add tests to backend/tests/)"
 
